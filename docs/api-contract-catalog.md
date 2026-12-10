@@ -6,7 +6,7 @@ It records each route's owner, transport, data shape, effects, and Nuve Local st
 The 39th `api/` string is a fragment, not a route.
 
 A machine-readable copy is maintained in the private research notes; tests there lock
-the route inventory and the 15-route allowlist.
+the route inventory and the supported-route allowlist.
 
 Paths preserve the firmware's slashes and Qt `%0`/`%1` placeholders. `Auth` is the
 boolean passed to the client executor; vendor authorization policy is unknown.
@@ -15,7 +15,7 @@ boolean passed to the client executor; vendor authorization policy is unknown.
 
 | ID | Firmware route | Method; auth; timeout | Owner | Behavior and consequence | Nuve Local support / details |
 | --- | --- | --- | --- | --- | --- |
-| R01 | `%0api/device/recovery-image?sn=%1` | POST; yes; 20 s | recovery report / `0x1f5280` | Raw compact/cached recovery JSON; response is transport-only; online failures retry every 10 s uncapped, while offline failure stalls retained filenames/hash data | Unsupported private recovery report; private research notes |
+| R01 | `%0api/device/recovery-image?sn=%1` | POST; yes; 20 s | recovery report / `0x1f5280` | Raw compact/cached recovery JSON; response is transport-only; online failures retry every 10 s uncapped, while offline failure stalls retained filenames/hash data | Supported privacy-preserving acknowledgement (report discarded to stop 10 s retries); private research notes |
 | R02 | `/api/customer` | GET; yes; 20 s | customer lookup / `0x1fc178` | Percent-encoded email query; empty success means new customer; returned contact data can persist despite mismatch warnings; retryable failures repeat at 5 s uncapped | Unsupported private onboarding lookup; private research notes |
 | R03 | `/api/device/settings` | POST; yes; 20 s | device preference push / `0x206044` | Complete preference/backlight projection; revision acknowledgement is delivery evidence, not later application proof; captured baseline is private persistent state | Supported strict observational ingestion; private research notes |
 | R04 | `/api/device/system` | POST; yes; 20 s | system push / `0x2066cc` | Complete 36-field HVAC/installer topology including serial and private SSID; partial/mismatched objects fail; no relay action | Supported complete read-only baseline ingestion; [field-matrix.md](field-matrix.md) |
@@ -56,18 +56,20 @@ boolean passed to the client executor; vendor authorization policy is unknown.
 
 ## Safety boundary
 
-The allowlist is exactly the 15 rows marked supported. It is not inferred from a
+The allowlist is exactly the 16 rows marked supported. It is not inferred from a
 known path, HTTP method, or harmless-looking name. Several unsupported calls mutate
 local identity or persistent state before acknowledgement; others can clear
 schedules, change timezone, lock the screen, reboot after reset, or exercise HVAC
 equipment. Unknown paths fail explicitly.
 
 “Supported” is also narrow. The Wi-Fi route acknowledges a report but never controls
-the radio; design temperatures return only the proven empty no-op; events are
-discarded; and command reports exist only as the terminal step of the allowlisted
-monitor-command recovery protocol. Settings and Auto control remain gated by exact
-firmware identity, complete private baselines, revision ordering, and independent
-post-delivery confirmation described in private research notes.
+the radio; recovery-image reports are schema-checked and discarded to stop uncapped
+10 s retries without exposing recovery updates; design temperatures return only the
+proven empty no-op; events are discarded; and command reports exist only as the
+terminal step of the allowlisted monitor-command recovery protocol. Settings and Auto
+control remain gated by exact firmware identity, complete private baselines, revision
+ordering, and independent post-delivery confirmation described in private research
+notes.
 
 Vendor-side authorization, retention, conflict handling, and business semantics are
 not embedded in the application and cannot be recovered from this corpus. Those

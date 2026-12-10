@@ -544,6 +544,65 @@ def test_private_client_identity_endpoint_remains_quietly_unsupported(
     assert matching[0].levelno == logging.DEBUG
 
 
+def test_perftest_schedule_endpoint_remains_quietly_unsupported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        server, runtime, _entry = _server()
+        caplog.set_level(logging.DEBUG, logger="custom_components.nuve_local.server")
+        async with TestClient(TestServer(server._create_app())) as client:
+            response = await client.get(
+                f"/api/sync/perftest/schedule?sn={SERIAL}",
+                headers=HEADERS,
+            )
+            assert response.status == 404
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    server_records = [
+        record for record in caplog.records if record.name == "custom_components.nuve_local.server"
+    ]
+    assert not [record for record in server_records if record.levelno >= logging.WARNING]
+    matching = [
+        record
+        for record in server_records
+        if "performance-test schedule endpoint" in record.getMessage()
+    ]
+    assert len(matching) == 1
+    assert matching[0].levelno == logging.DEBUG
+
+
+def test_first_full_settings_upload_logs_at_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        server, runtime, _entry = _server()
+        caplog.set_level(logging.INFO, logger="custom_components.nuve_local.server")
+        async with TestClient(TestServer(server._create_app())) as client:
+            response = await client.post(
+                "/api/sync/update",
+                headers=HEADERS,
+                json=_settings_upload(),
+            )
+            assert response.status == 200
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    server_records = [
+        record for record in caplog.records if record.name == "custom_components.nuve_local.server"
+    ]
+    assert not [record for record in server_records if record.levelno >= logging.WARNING]
+    matching = [
+        record
+        for record in server_records
+        if "Received authenticated Nuve full settings upload" in record.getMessage()
+    ]
+    assert len(matching) == 1
+    assert matching[0].levelno == logging.INFO
+
+
 def test_monitor_event_upload_is_validated_and_discarded() -> None:
     async def scenario() -> None:
         server, runtime, entry = _server()
@@ -573,6 +632,71 @@ def test_monitor_event_upload_is_validated_and_discarded() -> None:
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
+
+
+def test_recovery_image_report_is_validated_and_discarded(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        caplog.set_level(logging.DEBUG, logger="custom_components.nuve_local.server")
+        payload = {
+            "files": [
+                {
+                    "Name": "boot.gz",
+                    "CheckSum": "deadbeef" * 4,
+                    "CurrentFileSize": 10800310,
+                }
+            ]
+        }
+        async with TestClient(TestServer(server._create_app())) as client:
+            missing_sn = await client.post(
+                "/api/device/recovery-image",
+                headers=HEADERS,
+                json=payload,
+            )
+            assert missing_sn.status == 404
+
+            malformed = await client.post(
+                f"/api/device/recovery-image?sn={SERIAL}",
+                headers=HEADERS,
+                json={"unexpected": True},
+            )
+            assert malformed.status == 400
+            assert CONF_TOKEN_SHA256 not in entry.data
+
+            accepted = await client.post(
+                f"/api/device/recovery-image?sn={SERIAL}",
+                headers=HEADERS,
+                json=payload,
+            )
+            assert accepted.status == 200
+            assert await accepted.json() == {
+                "success": True,
+                "status": "ok",
+                "data": {},
+            }
+            assert CONF_TOKEN_SHA256 in entry.data
+            assert runtime.has_settings_baseline is False
+            assert runtime.state.records_received == 0
+            assert runtime.state.current_temperature is None
+            assert runtime.endpoint_counts["POST /api/device/recovery-image"] == 3
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    server_records = [
+        record for record in caplog.records if record.name == "custom_components.nuve_local.server"
+    ]
+    assert not [record for record in server_records if record.levelno >= logging.WARNING]
+    matching = [
+        record for record in server_records if "recovery-image report" in record.getMessage()
+    ]
+    assert len(matching) == 1
+    assert matching[0].levelno == logging.DEBUG
+    assert "boot.gz" not in caplog.text
+    assert "deadbeef" not in caplog.text
+    assert "10800310" not in caplog.text
 
 
 def test_forwarded_source_is_trusted_only_from_one_exact_proxy() -> None:

@@ -131,7 +131,7 @@ entities imply.
 | Account/customer | email, name, phone, membership/enabled flags, job ID, installer/customer records | Unsupported and never exposed as entities or diagnostics |
 | Lock/security | four-character screen PIN, locked state, master-unlock path, SSH verifier/keys, transfer authentication material | Lock routes unsupported; no credential values retained in repo or diagnostics |
 | Messages/alerts | message body/rich text, timestamps, read state, device-alert types | Inbox/alert sink unsupported; event targets are schema-checked then discarded |
-| Recovery/update | filenames, sizes, checksums, selection state, application/updater journals | Reports and update commands unsupported; documentation omits private values |
+| Recovery/update | filenames, sizes, checksums, selection state, application/updater journals | Startup recovery reports are acknowledged and discarded to stop 10 s retries; update commands remain unsupported; documentation omits private values |
 | Contractor/service | brand, phone, logo URL/image, technician-access URL, serial-bound external contact link | Only constrained configured metadata/logo projection is supported |
 
 Important disclosure paths are:

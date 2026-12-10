@@ -212,6 +212,7 @@ class NuveApiServer:
         app.router.add_post("/api/device/current-sensors", self._update_current_sensors)
         app.router.add_post("/api/device/current-stages", self._update_current_stages)
         app.router.add_post("/api/device/wifi-off", self._wifi_off)
+        app.router.add_post("/api/device/recovery-image", self._recovery_image)
         app.router.add_post("/api/monitor/data", self._monitor_data)
         app.router.add_post("/api/monitor/event", self._monitor_event)
         app.router.add_post("/api/monitor/report", self._monitor_report)
@@ -472,7 +473,7 @@ class NuveApiServer:
 
     async def _update_settings(self, request: web.Request) -> web.Response:
         if not self._logged_first_settings_upload:
-            _LOGGER.warning(
+            _LOGGER.info(
                 "Received authenticated Nuve full settings upload (%s bytes declared)",
                 request.content_length,
             )
@@ -616,6 +617,15 @@ class NuveApiServer:
             raise web.HTTPBadRequest(text="unexpected wifi-off request")
         return web.json_response(_devapi_success_payload({}))
 
+    async def _recovery_image(self, request: web.Request) -> web.Response:
+        """Acknowledge and discard startup recovery-image reports to stop 10 s retries."""
+
+        body = await self._json_object(request)
+        if not isinstance(body.get("files"), list):
+            raise web.HTTPBadRequest(text="recovery-image report is missing files")
+        _LOGGER.debug("Acknowledged and discarded Nuve recovery-image report")
+        return web.json_response(_devapi_success_payload({}))
+
     async def _monitor_data(self, request: web.Request) -> web.Response:
         payload = await request.read()
         try:
@@ -727,6 +737,11 @@ class NuveApiServer:
             _LOGGER.debug(
                 "Nuve thermostat requested the intentionally unsupported private "
                 "client-identity endpoint"
+            )
+        elif request.method == "GET" and request.path == "/api/sync/perftest/schedule":
+            _LOGGER.debug(
+                "Nuve thermostat requested the intentionally unsupported "
+                "performance-test schedule endpoint"
             )
         else:
             _LOGGER.warning(
