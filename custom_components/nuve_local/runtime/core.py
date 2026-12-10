@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..const import (
@@ -11,6 +11,8 @@ from ..const import (
     LAST_SEEN_NOTIFY_INTERVAL_SECONDS,
     LIVENESS_TIMEOUT_SECONDS,
     MAX_ALERT_ID,
+    MAX_ALERT_TYPE_LENGTH,
+    MAX_ALERTS_PER_PUSH,
 )
 from .persistence import PersistenceTransactions
 from .polling import RuntimePolling
@@ -100,6 +102,85 @@ class NuveRuntime(RuntimePolling):
         self.startup_report_count += 1
         self._notify_listeners()
         return self.startup_report_count
+
+    def async_restore_alert(
+        self,
+        alert_types: tuple[str, ...],
+        *,
+        received_at: datetime,
+        alert_id: int,
+        alert_count: int,
+    ) -> bool:
+        """Restore the last acknowledged alert from HA RestoreEntity state.
+
+        Returns True only when no live alert has been recorded yet this session
+        and every restored field passes strict validation. Restoring
+        ``last_alert_id`` also keeps generated IDs strictly monotonic across
+        restarts without writing to canonical baseline storage.
+        """
+
+        if self.last_alert_at is not None or self.alert_count > 0:
+            return False
+        if (
+            not 1 <= len(alert_types) <= MAX_ALERTS_PER_PUSH
+            or not all(
+                isinstance(item, str)
+                and 1 <= len(item) <= MAX_ALERT_TYPE_LENGTH
+                and item.isprintable()
+                for item in alert_types
+            )
+            or received_at.tzinfo is None
+            or received_at.utcoffset() is None
+            or isinstance(alert_id, bool)
+            or not isinstance(alert_id, int)
+            or not 1 <= alert_id <= MAX_ALERT_ID
+            or isinstance(alert_count, bool)
+            or not isinstance(alert_count, int)
+            or alert_count < 1
+        ):
+            return False
+        try:
+            normalized_at = received_at.astimezone(UTC)
+        except OverflowError:
+            return False
+        self.last_alert_type = alert_types[0]
+        self.last_alert_types = alert_types
+        self.last_alert_at = normalized_at
+        self.last_alert_id = alert_id
+        self.alert_count = alert_count
+        self._notify_listeners()
+        return True
+
+    def async_restore_startup_report(
+        self,
+        *,
+        received_at: datetime,
+        report_count: int,
+    ) -> bool:
+        """Restore the last recovery-image report from HA RestoreEntity state.
+
+        Returns True only when no live report has been recorded yet this session
+        and every restored field passes strict validation.
+        """
+
+        if self.last_startup_report_at is not None or self.startup_report_count > 0:
+            return False
+        if (
+            received_at.tzinfo is None
+            or received_at.utcoffset() is None
+            or isinstance(report_count, bool)
+            or not isinstance(report_count, int)
+            or report_count < 1
+        ):
+            return False
+        try:
+            normalized_at = received_at.astimezone(UTC)
+        except OverflowError:
+            return False
+        self.last_startup_report_at = normalized_at
+        self.startup_report_count = report_count
+        self._notify_listeners()
+        return True
 
     def _async_mark_unavailable(self) -> None:
         if not self.state.available:

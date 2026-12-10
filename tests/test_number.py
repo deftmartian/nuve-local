@@ -56,3 +56,35 @@ def test_fan_minutes_per_hour_rejects_invalid_values(value: float) -> None:
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
+
+
+def test_number_entity_rejects_bool_value_and_requires_online_and_value() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime_158()
+        # display_brightness reads raw settings["brightness"], exercising NuveNumber.native_value
+        brightness = number_entity(runtime, "display_brightness")
+        assert brightness.available is True
+        assert runtime.settings_snapshot is not None
+        runtime.settings_snapshot["settings"]["brightness"] = True
+        assert brightness.native_value is None
+        assert brightness.available is False
+
+        entity = number_entity(runtime, "fan_working_per_hour")
+        assert entity.available is True
+
+        # Bool value in settings must not be treated as int (0/1)
+        runtime.settings_snapshot["fan"]["workingPerHour"] = True
+        assert entity.native_value is None
+        assert entity.available is False
+
+        # Restore valid int, then drop availability: must become unavailable
+        runtime.settings_snapshot["fan"]["workingPerHour"] = 30
+        assert entity.native_value == 30
+        assert entity.available is True
+        from dataclasses import replace
+
+        runtime.state = replace(runtime.state, available=False)
+        assert entity.available is False
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())

@@ -11,6 +11,7 @@ from custom_components.nuve_local.data import NuveRuntimeData
 from custom_components.nuve_local.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nuve_local.models import NuveMode, NuveState
 from custom_components.nuve_local.runtime import NuveRuntime
+from tests.helpers import settings_upload
 
 
 class FakeServer:
@@ -161,5 +162,52 @@ def test_diagnostics_tolerate_missing_runtime_data() -> None:
         assert diagnostics["deployment"]["control_activation_ready"] is False
         assert "state" not in diagnostics
         assert "protocol" not in diagnostics
+
+    asyncio.run(scenario())
+
+
+def test_diagnostics_certificate_and_firmware_match_flags() -> None:
+    async def scenario() -> None:
+        base_data = {
+            "api_hostname": "devapi.nuvehvac.com",
+            "thermostat_ip": "192.0.2.23",
+            "serial": "00-000-000000",
+            "listen_host": "192.0.2.10",
+            "listen_port": 18443,
+        }
+        # Only cert (no private key) and only key (no cert) must both be False
+        for partial in (
+            {"certificate": "/config/nuve/fullchain.pem"},
+            {"private_key": "/config/nuve/privkey.pem"},
+        ):
+            entry = FakeEntry(data={**base_data, **partial})
+            diag = await async_get_config_entry_diagnostics(None, entry)  # type: ignore[arg-type]
+            assert diag["deployment"]["direct_certificate_configured"] is False
+
+        both = FakeEntry(
+            data={
+                **base_data,
+                "certificate": "/config/nuve/fullchain.pem",
+                "private_key": "/config/nuve/privkey.pem",
+            }
+        )
+        diag_both = await async_get_config_entry_diagnostics(None, both)  # type: ignore[arg-type]
+        assert diag_both["deployment"]["direct_certificate_configured"] is True
+
+        # configured_firmware_matches_baseline distinguishes match vs mismatch
+        rt = NuveRuntime(serial="00-000-000000", bootstrap_firmware_version="1.5.8")
+        upload = settings_upload("00-000-000000")
+        upload["firmware"]["firmware-version"] = "1.5.8"
+        rt.settings_snapshot = upload
+        matched_entry = FakeEntry(
+            data=base_data,
+            runtime_data=NuveRuntimeData(runtime=rt, server=FakeServer()),  # type: ignore[arg-type]
+        )
+        diag_match = await async_get_config_entry_diagnostics(None, matched_entry)  # type: ignore[arg-type]
+        assert diag_match["protocol"]["configured_firmware_matches_baseline"] is True
+
+        rt.bootstrap_firmware_version = "1.5.7.4"
+        diag_mismatch = await async_get_config_entry_diagnostics(None, matched_entry)  # type: ignore[arg-type]
+        assert diag_mismatch["protocol"]["configured_firmware_matches_baseline"] is False
 
     asyncio.run(scenario())

@@ -798,3 +798,99 @@ def test_unload_without_runtime_data_is_a_noop() -> None:
         assert await async_unload_entry(FakeHass(), entry) is True  # type: ignore[arg-type]
 
     asyncio.run(scenario())
+
+
+def test_contractor_partial_config_and_single_outdoor_source_and_migration_version(
+    monkeypatch: Any,
+) -> None:
+    from custom_components.nuve_local import (
+        _async_load_contractor_logo,
+        async_migrate_entry,
+    )
+    from custom_components.nuve_local.runtime import NuveRuntime
+
+    async def scenario() -> None:
+        # Partial contractor config (non-empty brand + empty phone) must not load logo
+        partial_rt = NuveRuntime(serial="00-000-000000")
+        partial = await _async_load_contractor_logo(
+            FakeHass(),  # type: ignore[arg-type]
+            {
+                "contractor_brand": "Acme",
+                "contractor_phone": "",
+                "contractor_logo_path": "/ssl/logo.png",
+            },
+            partial_rt,
+        )
+        assert partial is None
+        assert partial_rt.contractor_info_ready is False
+
+        # Only outdoor_temperature_entity (no weather_entity) still starts OutdoorSourceCoordinator
+        started: list[str] = []
+
+        class RecordingServer:
+            def __init__(self, *, runtime: Any, **kwargs: Any) -> None:
+                self._runtime = runtime
+
+            async def async_start(self) -> None:
+                return None
+
+            async def async_stop(self) -> None:
+                await self._runtime.async_shutdown()
+
+        class RecordingStore:
+            def __init__(self, hass: Any, entry_id: str, *, serial: str) -> None:
+                self.recovery_from_previous = False
+
+            async def async_load(self, *, serial: str) -> dict[str, Any]:
+                return {}
+
+        def recording_register(
+            hass: Any,
+            runtime: Any,
+            *,
+            outdoor_entity_id: str | None = None,
+            weather_entity_id: str | None = None,
+        ) -> list[Any]:
+            started.append(f"{outdoor_entity_id}:{weather_entity_id}")
+            return [lambda: None]
+
+        class OkConfigEntries:
+            async def async_forward_entry_setups(self, entry: Any, platforms: list[str]) -> None:
+                return None
+
+            async def async_unload_platforms(self, entry: Any, platforms: list[str]) -> bool:
+                return True
+
+        @dataclass
+        class OkHass:
+            bus: FakeBus = field(default_factory=FakeBus)
+            config_entries: OkConfigEntries = field(default_factory=OkConfigEntries)
+
+        monkeypatch.setattr("custom_components.nuve_local.NuveBaselineStore", RecordingStore)
+        monkeypatch.setattr("custom_components.nuve_local.NuveApiServer", RecordingServer)
+        monkeypatch.setattr(
+            "custom_components.nuve_local.register_outdoor_updates", recording_register
+        )
+        entry = FakeEntry(
+            data={
+                "serial": "00-000-000000",
+                "thermostat_ip": "192.0.2.23",
+                "listen_host": "127.0.0.1",
+                "listen_port": 18443,
+                "outdoor_temperature_entity": "sensor.outside",
+            }
+        )
+        assert await async_setup_entry(OkHass(), entry) is True  # type: ignore[arg-type]
+        assert started == ["sensor.outside:None"]
+        await async_unload_entry(OkHass(), entry)  # type: ignore[arg-type]
+
+        # Migration version 3 is a no-op returning True; version 4 fails closed
+        @dataclass
+        class VersionEntry:
+            version: int
+            data: dict[str, Any] = field(default_factory=dict)
+
+        assert await async_migrate_entry(OkHass(), VersionEntry(version=3)) is True  # type: ignore[arg-type]
+        assert await async_migrate_entry(OkHass(), VersionEntry(version=4)) is False  # type: ignore[arg-type]
+
+    asyncio.run(scenario())

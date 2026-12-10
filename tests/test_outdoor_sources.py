@@ -484,3 +484,36 @@ def test_forecast_backfills_today_only_from_a_fresh_observation(tmp_path: Path) 
             await async_stop_hass(hass, runtime)
 
     asyncio.run(scenario())
+
+
+def test_outdoor_conditions_rejects_empty_weather_values_and_preserves_updated_at() -> None:
+    from custom_components.nuve_local.runtime.outdoor import ForecastCache, OutdoorConditions
+
+    outdoor = OutdoorConditions()
+    outdoor.update(
+        18.0,
+        "Garden",
+        humidity_percent=None,
+        weather={"description": "", "icon": "01d"},
+        observed_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+        source="sensor",
+    )
+    assert outdoor.weather is None
+
+    outdoor.update(
+        18.0,
+        "Garden",
+        humidity_percent=None,
+        weather={"description": "clear sky", "icon": "01d"},
+        observed_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+        source="sensor",
+    )
+    assert outdoor.weather == {"description": "clear sky", "icon": "01d"}
+
+    explicit = datetime(2020, 1, 1, 8, 0, tzinfo=UTC)
+    cache = ForecastCache()
+    cache.update({"list": []}, status="ok", updated_at=explicit)
+    assert cache.updated_at == explicit
+    cache.update(None, status="unavailable", updated_at=None)
+    assert cache.updated_at is not None
+    assert cache.updated_at > explicit

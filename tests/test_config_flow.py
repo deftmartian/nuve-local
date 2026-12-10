@@ -670,3 +670,127 @@ def test_switching_to_direct_tls_clears_stored_proxy_port() -> None:
     effective = {**old_data, **old_options, **values}
     assert effective[CONF_THERMOSTAT_HTTPS_PORT] is None
     assert thermostat_https_authority(effective) == "nuve-local.example.net:18443"
+
+
+def test_commissioning_and_config_flow_exact_boundaries() -> None:
+    from custom_components.nuve_local.commissioning import valid_technician_url
+    from custom_components.nuve_local.config_flow import (
+        NuveLocalOptionsFlow,
+        _normalize_thermostat_https_port,
+        _strict_optional_integer,
+        _valid_api_hostname,
+    )
+
+    # commissioning.py: bool port, empty/non-str deadline, exact deadline equality, URL bounds
+    assert thermostat_https_port({CONF_THERMOSTAT_HTTPS_PORT: True}) is None
+    assert thermostat_https_port({CONF_THERMOSTAT_HTTPS_PORT: False}) is None
+    assert thermostat_https_port({CONF_THERMOSTAT_HTTPS_PORT: 1}) == 1
+    assert thermostat_https_port({CONF_THERMOSTAT_HTTPS_PORT: 65535}) == 65535
+    assert pairing_window_is_open({CONF_PAIRING_DEADLINE: ""}) is False
+    assert pairing_window_is_open({CONF_PAIRING_DEADLINE: 123}) is False
+    exact = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    assert pairing_window_is_open({CONF_PAIRING_DEADLINE: exact.isoformat()}, now=exact) is True
+    assert valid_technician_url(123) is False  # type: ignore[arg-type]
+    prefix = "https://example.invalid/"
+    assert valid_technician_url(prefix + "a" * (2048 - len(prefix))) is True
+    assert valid_technician_url(prefix + "a" * (2049 - len(prefix))) is False
+    assert valid_technician_url("https://example.invalid/a b") is True
+    assert valid_technician_url("https://example.invalid/\x1f") is False
+
+    # config_flow.py: integer coercion, port bounds, API hostname IPv4/IPv6/whitespace
+    assert _strict_optional_integer("") == ""
+    with pytest.raises(vol.Invalid):
+        _strict_optional_integer("   ")
+    assert _strict_optional_integer("+443") == 443
+    with pytest.raises(vol.Invalid):
+        _strict_optional_integer("not-a-number")
+    assert CONF_THERMOSTAT_HTTPS_PORT in _normalize_thermostat_https_port(
+        {CONF_THERMOSTAT_HTTPS_PORT: "   "}, DEPLOYMENT_PROFILE_REVERSE_PROXY
+    )
+    assert CONF_THERMOSTAT_HTTPS_PORT in _normalize_thermostat_https_port(
+        {CONF_THERMOSTAT_HTTPS_PORT: 0}, DEPLOYMENT_PROFILE_REVERSE_PROXY
+    )
+    assert CONF_THERMOSTAT_HTTPS_PORT in _normalize_thermostat_https_port(
+        {CONF_THERMOSTAT_HTTPS_PORT: 65536}, DEPLOYMENT_PROFILE_REVERSE_PROXY
+    )
+    assert _valid_api_hostname("192.0.2.10") is True
+    assert _valid_api_hostname(" 192.0.2.10") is False
+    assert _valid_api_hostname("") is False
+    assert _valid_api_hostname(123) is False
+    assert _valid_api_hostname("2001:db8::1") is False
+
+    # Direct TLS requires BOTH certificate and private_key
+    base_direct = {
+        CONF_DEPLOYMENT_PROFILE: DEPLOYMENT_PROFILE_DIRECT_TLS,
+        CONF_THERMOSTAT_IP: "192.0.2.23",
+        CONF_LISTEN_HOST: "127.0.0.1",
+        CONF_LISTEN_PORT: 18443,
+        CONF_API_HOSTNAME: "nuve-local.example.net",
+    }
+    assert CONF_CERTIFICATE in _validate_profile_network(
+        {**base_direct, CONF_CERTIFICATE: "/ssl/c.pem"}
+    )
+    assert CONF_CERTIFICATE in _validate_profile_network(
+        {**base_direct, CONF_PRIVATE_KEY: "/ssl/k.pem"}
+    )
+
+    # _prepare_network_config with blank listen_host and blank target reports listen_host error
+    prepared_missing, errors_missing = _prepare_network_config(
+        DEPLOYMENT_PROFILE_DIRECT_TLS,
+        {
+            CONF_THERMOSTAT_IP: "",
+            CONF_LISTEN_HOST: "",
+            CONF_LISTEN_PORT: 18443,
+            CONF_API_HOSTNAME: "nuve-local.example.net",
+            CONF_CERTIFICATE: "/ssl/c.pem",
+            CONF_PRIVATE_KEY: "/ssl/k.pem",
+        },
+    )
+    assert CONF_LISTEN_HOST in errors_missing
+    assert prepared_missing[CONF_LISTEN_HOST] == ""
+
+    # Contractor field exact 1024-char and URL exact 2048-char boundaries
+    contractor_base = {
+        CONF_CONTRACTOR_BRAND: "a" * 1024,
+        CONF_CONTRACTOR_PHONE: "555-0100",
+        CONF_CONTRACTOR_LOGO_PATH: "/ssl/logo.png",
+        CONF_CONTRACTOR_URL: prefix + "b" * (2048 - len(prefix)),
+    }
+    assert not _validate_contractor_config(contractor_base)
+    assert CONF_CONTRACTOR_BRAND in _validate_contractor_config(
+        {**contractor_base, CONF_CONTRACTOR_BRAND: "a" * 1025}
+    )
+    assert CONF_CONTRACTOR_BRAND in _validate_contractor_config(
+        {**contractor_base, CONF_CONTRACTOR_BRAND: "bad\x07brand"}
+    )
+    assert CONF_CONTRACTOR_URL in _validate_contractor_config(
+        {**contractor_base, CONF_CONTRACTOR_URL: prefix + "b" * (2049 - len(prefix))}
+    )
+
+    # Options flow _runtime() when runtime_data is None vs present with runtime=None
+    @dataclass
+    class _BareEntry:
+        data: dict[str, Any] = field(default_factory=dict)
+        options: dict[str, Any] = field(default_factory=dict)
+        runtime_data: Any = None
+
+    @dataclass
+    class _EmptyData:
+        runtime: Any = None
+
+    class _BoundOptionsFlow(NuveLocalOptionsFlow):
+        def __init__(self, target: Any) -> None:
+            self._target = target
+
+        @property
+        def config_entry(self) -> Any:
+            return self._target
+
+    async def _check_status() -> None:
+        for entry in (_BareEntry(runtime_data=None), _BareEntry(runtime_data=_EmptyData())):
+            result = await _BoundOptionsFlow(entry).async_step_status()
+            placeholders = result.get("description_placeholders") or {}
+            assert placeholders.get("listener") == "unavailable"
+            assert placeholders.get("control") == "runtime_unavailable"
+
+    asyncio.run(_check_status())

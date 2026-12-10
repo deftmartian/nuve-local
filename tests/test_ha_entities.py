@@ -561,3 +561,65 @@ def test_baseline_capture_press_reports_persistence_failure(tmp_path: Path) -> N
             await async_stop_hass(hass, runtime)
 
     asyncio.run(scenario())
+
+
+def test_last_alert_and_startup_report_restore_across_ha_reload(tmp_path: Path) -> None:
+    """RestoreEntity persists last_alert and last_startup_report across HA restarts."""
+
+    async def scenario() -> None:
+        from homeassistant.helpers import restore_state
+
+        alert_at = datetime(2026, 12, 10, 9, 15, tzinfo=UTC)
+        startup_at = datetime(2026, 12, 10, 9, 10, tzinfo=UTC)
+
+        hass1 = await async_start_hass(tmp_path)
+        runtime1 = NuveRuntime(serial=SERIAL, paired=True)
+        entry1 = attach_entry(hass1, runtime1)
+        try:
+            await async_mount(hass1, entry1, "sensor", enable_all=True)
+            aid = runtime1.async_record_alert(("temp_high", "air_quality"), received_at=alert_at)
+            runtime1.async_record_startup_report(received_at=startup_at)
+            runtime1.async_record_startup_report(received_at=startup_at + timedelta(minutes=1))
+            await hass1.async_block_till_done()
+
+            # Flush RestoreStateData to disk as HA does on shutdown
+            await restore_state.async_get(hass1).async_dump_states()
+        finally:
+            await async_stop_hass(hass1, runtime1)
+
+        # Boot a fresh Home Assistant instance against the same storage directory
+        hass2 = await async_start_hass(tmp_path)
+        runtime2 = NuveRuntime(serial=SERIAL, paired=True)
+        entry2 = attach_entry(hass2, runtime2)
+        try:
+            await async_mount(hass2, entry2, "sensor", enable_all=True)
+            alert_id_entity = entity_id_for(hass2, "sensor", "last_alert")
+            startup_id_entity = entity_id_for(hass2, "sensor", "last_startup_report")
+
+            assert runtime2.last_alert_type == "temp_high"
+            assert runtime2.last_alert_types == ("temp_high", "air_quality")
+            assert runtime2.last_alert_id == aid
+            assert runtime2.last_alert_at == alert_at
+            assert runtime2.alert_count == 1
+            assert runtime2.last_startup_report_at == startup_at + timedelta(minutes=1)
+            assert runtime2.startup_report_count == 2
+
+            assert _state(hass2, alert_id_entity).state == "temp_high"
+            assert _state(hass2, alert_id_entity).attributes["alert_id"] == aid
+            assert (
+                _state(hass2, startup_id_entity).state
+                == (startup_at + timedelta(minutes=1)).isoformat()
+            )
+            # Restoring diagnostic sensors must not create or touch canonical baseline storage
+            assert not list((tmp_path / ".storage").glob("nuve_local.*.baselines"))
+
+            # Monotonic alert_id continues above restored ID even on earlier wall clock
+            next_aid = runtime2.async_record_alert(
+                ("fan_malfunction",), received_at=alert_at - timedelta(minutes=30)
+            )
+            assert next_aid == aid + 1
+            assert runtime2.alert_count == 2
+        finally:
+            await async_stop_hass(hass2, runtime2)
+
+    asyncio.run(scenario())

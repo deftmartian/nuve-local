@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Persist the **Last alert** and **Last startup report** diagnostic sensors
+  across Home Assistant restarts and config-entry reloads via Home Assistant's
+  `RestoreEntity` storage, keeping generated alert IDs strictly monotonic across
+  restarts without altering canonical baseline storage.
+
 ## 0.0.9 - 2026-12-10
 
 ### Added

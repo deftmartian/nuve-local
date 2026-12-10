@@ -74,7 +74,8 @@ class RuntimeState:
     _recovery_full_monitor_seen: bool = field(default=False, repr=False)
     outdoor_sources_configured: bool = False
     # Acknowledged firmware alert pushes and startup (recovery-image) reports.
-    # Runtime-only: alert types are firmware enum names; no serial or body is kept.
+    # Restored via Home Assistant RestoreEntity across restarts/reloads rather
+    # than stored in canonical baselines; no serial or request body is kept.
     last_alert_type: str | None = None
     last_alert_types: tuple[str, ...] = ()
     last_alert_at: datetime | None = None

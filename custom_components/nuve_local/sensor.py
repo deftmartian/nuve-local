@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -22,6 +22,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 
 from .data import NuveConfigEntry
 from .entity import NuveEntity
@@ -89,6 +90,7 @@ class NuveSensorEntityDescription(SensorEntityDescription):
     # settings diagnostics are available once their value is known.
     telemetry: bool = False
     attributes_fn: Callable[[NuveRuntime], dict[str, Any]] | None = None
+    restore_kind: Literal["alert", "startup_report"] | None = None
 
 
 def _last_alert_attributes(runtime: NuveRuntime) -> dict[str, Any]:
@@ -249,6 +251,7 @@ SENSORS: tuple[NuveSensorEntityDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda runtime: runtime.last_alert_type,
         attributes_fn=_last_alert_attributes,
+        restore_kind="alert",
     ),
     NuveSensorEntityDescription(
         key="last_startup_report",
@@ -256,6 +259,7 @@ SENSORS: tuple[NuveSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda runtime: runtime.last_startup_report_at,
+        restore_kind="startup_report",
     ),
     NuveSensorEntityDescription(
         telemetry=True,
@@ -501,9 +505,38 @@ async def async_setup_entry(
     runtime = entry.runtime_data.runtime
     async_add_entities(
         [
-            *(NuveSensor(runtime, description) for description in (*SENSORS, *RUNTIME_SENSORS)),
+            *(
+                NuveRestoredSensor(runtime, description)
+                if description.restore_kind is not None
+                else NuveSensor(runtime, description)
+                for description in (*SENSORS, *RUNTIME_SENSORS)
+            ),
         ]
     )
+
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timezone-aware timestamp string into UTC or return None."""
+
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(UTC)
+    except ValueError, OverflowError:
+        return None
+
+
+@dataclass(frozen=True)
+class _NuveExtraStoredData(ExtraStoredData):
+    """Non-secret restore payload for alert and startup-report diagnostic sensors."""
+
+    data: dict[str, Any]
+
+    def as_dict(self) -> dict[str, Any]:
+        return dict(self.data)
 
 
 class NuveSensor(NuveEntity, SensorEntity):
@@ -530,3 +563,85 @@ class NuveSensor(NuveEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any] | None:
         attributes_fn = self.entity_description.attributes_fn
         return attributes_fn(self._runtime) if attributes_fn is not None else None
+
+
+class NuveRestoredSensor(NuveSensor, RestoreEntity):
+    """Diagnostic sensor whose last acknowledged record survives HA restarts/reloads."""
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData | None:
+        if self.entity_description.restore_kind == "alert":
+            if self._runtime.last_alert_at is None or self._runtime.last_alert_id is None:
+                return None
+            return _NuveExtraStoredData(
+                {
+                    "alert_types": list(self._runtime.last_alert_types),
+                    "received_at": self._runtime.last_alert_at.isoformat(),
+                    "alert_id": self._runtime.last_alert_id,
+                    "alert_count": self._runtime.alert_count,
+                }
+            )
+        if self._runtime.last_startup_report_at is None:
+            return None
+        return _NuveExtraStoredData(
+            {
+                "received_at": self._runtime.last_startup_report_at.isoformat(),
+                "report_count": self._runtime.startup_report_count,
+            }
+        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_extra = await self.async_get_last_extra_data()
+        extra_dict = last_extra.as_dict() if last_extra is not None else None
+        if self.entity_description.restore_kind == "alert":
+            if self._try_restore_alert(extra_dict):
+                return
+            last_state = await self.async_get_last_state()
+            if last_state is not None:
+                self._try_restore_alert(last_state.attributes)
+            return
+        if self._try_restore_startup_report(extra_dict):
+            return
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            received_at = _parse_iso_datetime(last_state.state)
+            if received_at is not None:
+                self._runtime.async_restore_startup_report(
+                    received_at=received_at,
+                    report_count=1,
+                )
+
+    def _try_restore_alert(self, payload: Mapping[str, Any] | None) -> bool:
+        if not isinstance(payload, Mapping):
+            return False
+        raw_types = payload.get("alert_types")
+        received_at = _parse_iso_datetime(payload.get("received_at"))
+        alert_id = payload.get("alert_id")
+        alert_count = payload.get("alert_count")
+        if (
+            not isinstance(raw_types, list)
+            or not all(isinstance(item, str) for item in raw_types)
+            or received_at is None
+            or not isinstance(alert_id, int)
+            or not isinstance(alert_count, int)
+        ):
+            return False
+        return self._runtime.async_restore_alert(
+            tuple(raw_types),
+            received_at=received_at,
+            alert_id=alert_id,
+            alert_count=alert_count,
+        )
+
+    def _try_restore_startup_report(self, payload: Mapping[str, Any] | None) -> bool:
+        if not isinstance(payload, Mapping):
+            return False
+        received_at = _parse_iso_datetime(payload.get("received_at"))
+        report_count = payload.get("report_count")
+        if received_at is None or not isinstance(report_count, int):
+            return False
+        return self._runtime.async_restore_startup_report(
+            received_at=received_at,
+            report_count=report_count,
+        )
