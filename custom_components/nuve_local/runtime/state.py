@@ -49,6 +49,11 @@ class RuntimeState:
     last_settings_poll: datetime | None = None
     last_settings_upload: datetime | None = None
     last_auto_mode_upload: datetime | None = None
+    # Server receipt of the latest accepted upload in each family, including
+    # canonical echoes. Monitor evidence that may predate it never rewrites
+    # the uploaded baseline (last_*_upload track only authority-revoking ones).
+    settings_upload_observed_at: datetime | None = None
+    auto_mode_upload_observed_at: datetime | None = None
     live_data_command_time: str | None = None
     last_monitor_upload: datetime | None = None
     current_temperature_observed_at: datetime | None = None
@@ -60,6 +65,13 @@ class RuntimeState:
     bootstrap_settings_served: bool = False
     bootstrap_auto_served: bool = False
     authoritative_control_monitor_seen: bool = False
+    # Durable marker written when baselines were resealed from the previous-good
+    # copy: the lost newer write may have changed device state, so control stays
+    # closed until this session accepts both a complete Settings upload and a
+    # full monitor snapshot. Progress is in memory only (fail-closed on restart).
+    recovery_resync_required: bool = False
+    _recovery_settings_upload_seen: bool = field(default=False, repr=False)
+    _recovery_full_monitor_seen: bool = field(default=False, repr=False)
     outdoor_sources_configured: bool = False
     _listeners: set[Callable[[], None]] = field(default_factory=set)
     _liveness_timer: OneShotTimer = field(default_factory=OneShotTimer, init=False, repr=False)
@@ -107,6 +119,21 @@ class RuntimeState:
     @persistence_recovered_from_previous.setter
     def persistence_recovered_from_previous(self, value: bool) -> None:
         self._persistence.recovered_from_previous = value
+
+    def _recovery_upload_completes_resync(self) -> bool:
+        """Return whether a complete Settings upload now finishes recovery."""
+
+        return self.recovery_resync_required and self._recovery_full_monitor_seen
+
+    def _note_recovery_full_monitor(self) -> None:
+        """Record a full monitor snapshot toward clearing the recovery marker."""
+
+        if not self.recovery_resync_required:
+            return
+        if self._recovery_settings_upload_seen:
+            self.recovery_resync_required = False
+        else:
+            self._recovery_full_monitor_seen = True
 
     @property
     def has_settings_baseline(self) -> bool:

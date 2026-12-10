@@ -22,6 +22,8 @@ class RuntimeTransactions(RuntimeReadiness):
         # bootstrap layer above this one provides the implementation.
         def _schedule_automatic_bootstrap_if_ready(self) -> None: ...
 
+        def _schedule_restored_bootstrap_expiry(self) -> None: ...
+
     def _notify_listeners(self) -> None:
         self._trace_control_block_transition()
         for listener in tuple(self._listeners):
@@ -48,6 +50,7 @@ class RuntimeTransactions(RuntimeReadiness):
         """Register a callback used when uncertainty changes outside a request."""
 
         self._persistence.listener = listener
+        self._schedule_restored_bootstrap_expiry()
         self._schedule_automatic_bootstrap_if_ready()
 
     async def async_persist_and_commit(
@@ -94,4 +97,6 @@ class RuntimeTransactions(RuntimeReadiness):
             }
         if self.uncertain_command is not None:
             data["uncertain_command"] = serialize_uncertainty(self.uncertain_command)
+        if self.recovery_resync_required:
+            data["recovery_resync_required"] = True
         return data

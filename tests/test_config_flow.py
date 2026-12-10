@@ -31,7 +31,7 @@ from custom_components.nuve_local.config_flow import (
     _control_schema,
     _network_schema,
     _normalize_api_hostname,
-    _normalize_temp_correction_version,
+    _normalize_commissioning_values,
     _pairing_schema,
     _prepare_network_config,
     _profile_schema,
@@ -360,12 +360,30 @@ def test_commissioning_schema_is_http_flow_serializable() -> None:
     schema = _commissioning_schema({CONF_TEMP_CORRECTION_VERSION: 1})
     serialized = _http_flow_schema(schema)
     marker = next(field for field in serialized if field["name"] == CONF_TEMP_CORRECTION_VERSION)
-    assert marker["default"] == "1"
+    # Suggested, never a default: a default must be one of the select's options.
+    assert "default" not in marker
+    assert marker["description"] == {"suggested_value": "1"}
     assert marker["selector"]["select"]["options"] == ["1", "2", "3"]
 
     user_input = {CONF_TEMP_CORRECTION_VERSION: "2"}
-    assert not _normalize_temp_correction_version(user_input)
+    assert not _normalize_commissioning_values(user_input)
     assert user_input[CONF_TEMP_CORRECTION_VERSION] == 2
+    # An omitted (cleared) technician URL is the attested empty stock value.
+    assert user_input[CONF_BOOTSTRAP_TECHNICIAN_URL] == ""
+
+
+def test_commissioning_selects_never_default_to_an_unoffered_value() -> None:
+    for defaults in ({}, {CONF_BOOTSTRAP_FIRMWARE_VERSION: "9.9", CONF_TEMP_CORRECTION_VERSION: 7}):
+        for field_schema in _http_flow_schema(_commissioning_schema(defaults)):
+            if "select" in field_schema.get("selector", {}):
+                assert "default" not in field_schema
+                assert "description" not in field_schema
+    schema = _commissioning_schema({CONF_BOOTSTRAP_FIRMWARE_VERSION: "1.5.8"})
+    firmware = next(m for m in schema.schema if m.schema == CONF_BOOTSTRAP_FIRMWARE_VERSION)
+    assert firmware.description == {"suggested_value": "1.5.8"}
+    # Required selects carry no default, so an incomplete submission is rejected.
+    with pytest.raises(vol.Invalid):
+        schema({CONF_BOOTSTRAP_METADATA_CONFIRMED: True})
 
 
 def test_source_selectors_are_optional_and_preserve_suggestions() -> None:

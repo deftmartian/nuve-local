@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import struct
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-import custom_components.nuve_local.runtime.rules as runtime_rules
+import custom_components.nuve_local.server as server_module
 from custom_components.nuve_local.auth import token_sha256
 from custom_components.nuve_local.commissioning import new_pairing_deadline
 from custom_components.nuve_local.const import (
@@ -32,12 +33,21 @@ from custom_components.nuve_local.const import (
     UNKNOWN_ENDPOINT_OVERFLOW_PATH,
 )
 from custom_components.nuve_local.contractor import contractor_logo_signature
-from custom_components.nuve_local.errors import CommandOutcomeUncertainError, ControlNotReadyError
+from custom_components.nuve_local.errors import (
+    CommandOutcomeUncertainError,
+    ControlNotReadyError,
+    RuntimeStoppedError,
+)
 from custom_components.nuve_local.models import NuveMode, NuveState, NuveSystemType
 from custom_components.nuve_local.runtime import NuveRuntime
 from custom_components.nuve_local.server import NuveApiServer
 from custom_components.nuve_local.storage import _build_storage_envelope, validate_stored_baselines
-from tests.helpers import accept_auto_mode_snapshot, accept_settings_snapshot, settings_upload
+from tests.helpers import (
+    accept_auto_mode_snapshot,
+    accept_settings_snapshot,
+    settings_upload,
+    system_settings,
+)
 
 # America/Puerto_Rico keeps UTC-4 all year, so the expected offset is a constant
 # and these tests do not depend on the date they run (Halifax failed every winter).
@@ -125,6 +135,11 @@ class FakeConfig:
 class FakeHass:
     config_entries: FakeConfigEntries = field(default_factory=FakeConfigEntries)
     config: FakeConfig = field(default_factory=FakeConfig)
+    executor_jobs: int = 0
+
+    async def async_add_executor_job(self, target: Any, *args: Any) -> Any:
+        self.executor_jobs += 1
+        return target(*args)
 
 
 @dataclass
@@ -168,6 +183,26 @@ class FinalBoundaryFailingStore:
         uncertainty = data.get("uncertain_command")
         if isinstance(uncertainty, dict) and uncertainty.get("delivered_at") is not None:
             raise OSError("synthetic final-boundary persistence failure")
+        self.saved.append(data)
+
+
+@dataclass
+class StalledFinalBoundaryStore:
+    """Persist write-ahead state, then stall the post-send delivery boundary."""
+
+    saved: list[dict[str, Any]] = field(default_factory=list)
+    release: asyncio.Event | None = None
+    stalled: bool = False
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        uncertainty = data.get("uncertain_command")
+        if (
+            self.release is not None
+            and isinstance(uncertainty, dict)
+            and uncertainty.get("delivered_at") is not None
+        ):
+            self.stalled = True
+            await self.release.wait()
         self.saved.append(data)
 
 
@@ -496,12 +531,13 @@ def test_authenticated_http_error_paths_fail_without_pairing_or_mutation() -> No
             assert non_object.status == 400
             assert await non_object.text() == "JSON body must be an object"
 
-            wifi_off = await client.post(
-                f"/api/device/wifi-off?sn={SERIAL}",
-                headers=HEADERS,
-                json={"manual_off": True},
-            )
-            assert wifi_off.status == 400
+            for invalid in ({"manual_off": 1}, {"manual_off": 0}, {}, {"manual_off": True, "x": 1}):
+                wifi_off = await client.post(
+                    f"/api/device/wifi-off?sn={SERIAL}",
+                    headers=HEADERS,
+                    json=invalid,
+                )
+                assert wifi_off.status == 400
 
             report = await client.post(
                 f"/api/monitor/report?sn={SERIAL}",
@@ -544,6 +580,65 @@ def test_private_client_identity_endpoint_remains_quietly_unsupported(
     assert matching[0].levelno == logging.DEBUG
 
 
+def test_perftest_schedule_endpoint_remains_quietly_unsupported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        server, runtime, _entry = _server()
+        caplog.set_level(logging.DEBUG, logger="custom_components.nuve_local.server")
+        async with TestClient(TestServer(server._create_app())) as client:
+            response = await client.get(
+                f"/api/sync/perftest/schedule?sn={SERIAL}",
+                headers=HEADERS,
+            )
+            assert response.status == 404
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    server_records = [
+        record for record in caplog.records if record.name == "custom_components.nuve_local.server"
+    ]
+    assert not [record for record in server_records if record.levelno >= logging.WARNING]
+    matching = [
+        record
+        for record in server_records
+        if "performance-test schedule endpoint" in record.getMessage()
+    ]
+    assert len(matching) == 1
+    assert matching[0].levelno == logging.DEBUG
+
+
+def test_first_full_settings_upload_logs_at_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        server, runtime, _entry = _server()
+        caplog.set_level(logging.INFO, logger="custom_components.nuve_local.server")
+        async with TestClient(TestServer(server._create_app())) as client:
+            response = await client.post(
+                "/api/sync/update",
+                headers=HEADERS,
+                json=_settings_upload(),
+            )
+            assert response.status == 200
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    server_records = [
+        record for record in caplog.records if record.name == "custom_components.nuve_local.server"
+    ]
+    assert not [record for record in server_records if record.levelno >= logging.WARNING]
+    matching = [
+        record
+        for record in server_records
+        if "Received authenticated Nuve full settings upload" in record.getMessage()
+    ]
+    assert len(matching) == 1
+    assert matching[0].levelno == logging.INFO
+
+
 def test_monitor_event_upload_is_validated_and_discarded() -> None:
     async def scenario() -> None:
         server, runtime, entry = _server()
@@ -573,6 +668,87 @@ def test_monitor_event_upload_is_validated_and_discarded() -> None:
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
+
+
+def test_recovery_image_report_acknowledges_any_json_object_and_discards_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        caplog.set_level(logging.DEBUG, logger="custom_components.nuve_local.server")
+        payload = {
+            "files": [
+                {
+                    "Name": "boot.gz",
+                    "CheckSum": "deadbeef" * 4,
+                    "CurrentFileSize": 10800310,
+                }
+            ]
+        }
+        async with TestClient(TestServer(server._create_app())) as client:
+            missing_sn = await client.post(
+                "/api/device/recovery-image",
+                headers=HEADERS,
+                json=payload,
+            )
+            assert missing_sn.status == 404
+
+            not_an_object = await client.post(
+                f"/api/device/recovery-image?sn={SERIAL}",
+                headers=HEADERS,
+                json=payload["files"],
+            )
+            assert not_an_object.status == 400
+            assert CONF_TOKEN_SHA256 not in entry.data
+
+            # An unexpected object shape is still acknowledged: rejecting it
+            # would restart the firmware's uncapped 10 s retry loop.
+            for unexpected in ({"unexpected": True}, {"files": "boot.gz"}, {}):
+                acknowledged = await client.post(
+                    f"/api/device/recovery-image?sn={SERIAL}",
+                    headers=HEADERS,
+                    json=unexpected,
+                )
+                assert acknowledged.status == 200
+                assert await acknowledged.json() == {
+                    "success": True,
+                    "status": "ok",
+                    "data": {},
+                }
+            assert CONF_TOKEN_SHA256 in entry.data
+
+            accepted = await client.post(
+                f"/api/device/recovery-image?sn={SERIAL}",
+                headers=HEADERS,
+                json=payload,
+            )
+            assert accepted.status == 200
+            assert await accepted.json() == {
+                "success": True,
+                "status": "ok",
+                "data": {},
+            }
+            assert CONF_TOKEN_SHA256 in entry.data
+            assert runtime.has_settings_baseline is False
+            assert runtime.state.records_received == 0
+            assert runtime.state.current_temperature is None
+            assert runtime.endpoint_counts["POST /api/device/recovery-image"] == 6
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    server_records = [
+        record for record in caplog.records if record.name == "custom_components.nuve_local.server"
+    ]
+    assert not [record for record in server_records if record.levelno >= logging.WARNING]
+    matching = [
+        record for record in server_records if "recovery-image report" in record.getMessage()
+    ]
+    assert len(matching) == 4
+    assert all(record.levelno == logging.DEBUG for record in matching)
+    assert "boot.gz" not in caplog.text
+    assert "deadbeef" not in caplog.text
+    assert "10800310" not in caplog.text
 
 
 def test_forwarded_source_is_trusted_only_from_one_exact_proxy() -> None:
@@ -766,9 +942,8 @@ def test_current_sensor_ack_uses_firmware_reply_types() -> None:
     asyncio.run(scenario())
 
 
-def test_real_http_command_delivery_journals_then_confirms(monkeypatch: Any) -> None:
+def test_real_http_command_delivery_journals_then_confirms() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         store = FakeBaselineStore()
         server, runtime, entry = _server(baseline_store=store)
         entry.data[CONF_TOKEN_SHA256] = token_sha256(TOKEN)
@@ -822,6 +997,8 @@ def test_real_http_command_delivery_journals_then_confirms(monkeypatch: Any) -> 
             assert runtime.uncertain_command is not None
             assert runtime.uncertain_command.revision == body["setting"]["last_update"]
 
+            # Production 30 s skew: the delivery-second monitor record arrives
+            # first and the firmware's coherent full upload completes the proof.
             await asyncio.sleep(0.002)
             confirmed_at = datetime.now(UTC)
             await runtime.async_process_monitor_state(
@@ -833,9 +1010,16 @@ def test_real_http_command_delivery_journals_then_confirms(monkeypatch: Any) -> 
                     records_received=1,
                 )
             )
+            assert not command.done()
+            echo = _settings_upload()
+            echo["temp"] = 22.0
+            uploaded = await client.post("/api/sync/update", headers=HEADERS, json=echo)
+            assert uploaded.status == 200
             await command
             assert runtime.uncertain_command is None
+            assert "uncertain_command" not in store.saved[-1]
             assert runtime.live_data_command_time == body["setting"]["last_update"]
+            assert store.saved[-1]["live_data_command_time"] == body["setting"]["last_update"]
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -1179,11 +1363,8 @@ def test_real_http_backlight_command_preserves_hvac_and_confirms_after_persisten
     asyncio.run(scenario())
 
 
-def test_real_http_final_boundary_failure_returns_sent_body_and_latches_control(
-    monkeypatch: Any,
-) -> None:
+def test_real_http_final_boundary_failure_returns_sent_body_and_latches_control() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         store = FinalBoundaryFailingStore()
         server, runtime, entry = _server(baseline_store=store)
         entry.data[CONF_TOKEN_SHA256] = token_sha256(TOKEN)
@@ -1535,5 +1716,341 @@ def test_unsupported_paths_cannot_grow_the_endpoint_counter_without_bound() -> N
         assert runtime.endpoint_counts["GET /probe/0"] == 2
         assert runtime.endpoint_counts[f"GET {UNKNOWN_ENDPOINT_OVERFLOW_PATH}"] == 8
         assert runtime.endpoint_counts["GET /"] == 1
+
+    asyncio.run(scenario())
+
+
+def _paired(server: NuveApiServer, runtime: NuveRuntime, entry: FakeEntry) -> None:
+    entry.data[CONF_TOKEN_SHA256] = token_sha256(TOKEN)
+    runtime.paired = True
+
+
+def _preferences() -> dict[str, Any]:
+    return copy.deepcopy(cast(dict[str, Any], _settings_upload()["settings"]))
+
+
+def test_only_get_root_bypasses_the_serial_and_token_gates() -> None:
+    async def scenario() -> None:
+        server, runtime, _ = _server()
+        async with TestClient(TestServer(server._create_app())) as client:
+            probe = await client.get("/", headers={"Host": "devapi.nuvehvac.com"})
+            assert probe.status == 200
+
+            no_serial = await client.post("/", headers=HEADERS, json={})
+            assert no_serial.status == 404
+
+            no_token = await client.post(
+                f"/?sn={SERIAL}", headers={"Host": "devapi.nuvehvac.com"}, json={}
+            )
+            assert no_token.status == 401
+        assert runtime.paired is False
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_sync_alerts_remains_fail_closed() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        async with TestClient(TestServer(server._create_app())) as client:
+            alerts = await client.post(f"/api/sync/alerts?sn={SERIAL}", headers=HEADERS, json={})
+            assert alerts.status == 404
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_handler_timeout_returns_service_unavailable(monkeypatch: Any) -> None:
+    monkeypatch.setattr(server_module, "REQUEST_TIMEOUT_SECONDS", 0.05)
+
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        async with TestClient(TestServer(server._create_app())) as client:
+            # Hold the coordinator lock so the handler cannot finish in time.
+            async with runtime.persistence_lock:
+                timed_out = await client.post(
+                    f"/api/device/current-sensors?sn={SERIAL}",
+                    headers=HEADERS,
+                    json={"current_temp": "21", "current_humidity": "40", "co2_id": 1},
+                )
+            assert timed_out.status == 503
+            assert await timed_out.json() == {"success": False, "status": "unavailable"}
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_handler_timeout_after_a_sent_command_body_keeps_that_response(
+    monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(server_module, "REQUEST_TIMEOUT_SECONDS", 0.05)
+
+    async def scenario() -> None:
+        store = StalledFinalBoundaryStore()
+        server, runtime, entry = _server(baseline_store=store)
+        _paired(server, runtime, entry)
+        now = datetime.now(UTC)
+        accept_settings_snapshot(runtime, _settings_upload(), received_at=now)
+        accept_auto_mode_snapshot(
+            runtime,
+            {"auto_temp_low": 19.0, "auto_temp_high": 23.0, "is_active": False, "mode": "heating"},
+            received_at=now,
+        )
+        runtime.async_set_outdoor_temperature(10.0, "Test outdoor", observed_at=now)
+        await runtime.async_process_monitor_state(
+            NuveState(
+                available=True,
+                last_seen=now,
+                sample_time=now,
+                monitor_is_sync=True,
+                current_temperature=21.0,
+                target_temperature=21.5,
+                target_humidity=40.0,
+                auto_temperature_low=19.0,
+                auto_temperature_high=23.0,
+                system_type=NuveSystemType.HEAT_PUMP,
+                mode=NuveMode.HEAT,
+                schedule_type=9,
+                records_received=1,
+            )
+        )
+        runtime.control_enabled = True
+
+        async with TestClient(TestServer(server._create_app())) as client:
+            await client.get(f"/api/sync/getSettings?sn={SERIAL}", headers=HEADERS)
+            store.release = asyncio.Event()
+            command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
+            await asyncio.sleep(0)
+            # The body is written before the final boundary write stalls past
+            # the request timeout: the client receives the command, not a 503.
+            delivered = await client.get(f"/api/sync/getSettings?sn={SERIAL}", headers=HEADERS)
+            assert delivered.status == 200
+            assert (await delivered.json())["data"]["temp"] == 22.0
+            assert store.stalled is True
+            await asyncio.sleep(0.1)
+            store.release.set()
+            for _ in range(40):
+                if store.saved and store.saved[-1]["uncertain_command"]["delivered_at"]:
+                    break
+                await asyncio.sleep(0.005)
+            # The runtime's own cancellation handling still made the boundary durable.
+            assert store.saved[-1]["uncertain_command"]["delivered_at"] is not None
+            assert not command.done()
+        await runtime.async_shutdown()
+        with pytest.raises(RuntimeStoppedError):
+            await command
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.nuve_local.server"):
+        asyncio.run(scenario())
+    assert "timed out" not in caplog.text
+
+
+def test_pairing_log_does_not_contain_the_serial(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        async with TestClient(TestServer(server._create_app())) as client:
+            accepted = await client.post(
+                f"/api/monitor/data?sn={SERIAL}",
+                headers={**HEADERS, "Content-Type": "application/x-protobuf"},
+                data=_monitor_payload(),
+            )
+            assert accepted.status == 200
+        assert CONF_TOKEN_SHA256 in entry.data
+        await runtime.async_shutdown()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())
+    pairing = [
+        record.getMessage()
+        for record in caplog.records
+        if "bearer-token fingerprint" in record.getMessage()
+    ]
+    assert len(pairing) == 1
+    assert SERIAL not in pairing[0]
+    assert TOKEN not in caplog.text
+
+
+def test_wifi_off_accepts_both_json_booleans() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        async with TestClient(TestServer(server._create_app())) as client:
+            for manual_off in (True, False):
+                response = await client.post(
+                    f"/api/device/wifi-off?sn={SERIAL}",
+                    headers=HEADERS,
+                    json={"manual_off": manual_off},
+                )
+                assert response.status == 200
+                assert await response.json() == {"success": True, "status": "ok", "data": {}}
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_device_settings_endpoint_exact_contract() -> None:
+    async def scenario() -> None:
+        server, runtime, _ = _server()
+        async with TestClient(TestServer(server._create_app())) as client:
+            baseline = await client.post(
+                "/api/sync/update", headers=HEADERS, json=_settings_upload()
+            )
+            assert baseline.status == 200
+
+            query_serial = await client.post(
+                f"/api/device/settings?sn={SERIAL}",
+                headers=HEADERS,
+                json={**_preferences(), "speaker": 40},
+            )
+            assert query_serial.status == 200
+            ack = (await query_serial.json())["data"]
+            assert ack == {
+                "last_update": runtime.settings_revision,
+                "setting": {"last_update": runtime.settings_revision},
+            }
+            assert runtime.settings_snapshot is not None
+            assert runtime.settings_snapshot["settings"]["speaker"] == 40
+
+            # The route literal has no ?sn= template: the body serial identifies it.
+            body_serial = await client.post(
+                "/api/device/settings",
+                headers=HEADERS,
+                json={
+                    **_preferences(),
+                    "sn": SERIAL,
+                    "backlight": {"on": False, "hue": 0.0, "value": 1.0, "shadeIndex": 0},
+                },
+            )
+            assert body_serial.status == 200
+            snapshot = runtime.settings_snapshot
+            assert snapshot["backlight"]["on"] is False
+            assert "sn" not in snapshot["settings"]
+            assert "backlight" not in snapshot["settings"]
+            assert snapshot["settings"]["speaker"] == 50
+
+            revision = runtime.settings_revision
+            anonymous = await client.post(
+                "/api/device/settings", headers=HEADERS, json=_preferences()
+            )
+            assert anonymous.status == 404
+            wrong_body = await client.post(
+                f"/api/device/settings?sn={SERIAL}",
+                headers=HEADERS,
+                json={**_preferences(), "sn": "wrong"},
+            )
+            assert wrong_body.status == 400
+            wrong_query = await client.post(
+                "/api/device/settings?sn=wrong",
+                headers=HEADERS,
+                json={**_preferences(), "sn": SERIAL},
+            )
+            assert wrong_query.status == 404
+            assert runtime.settings_revision == revision
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_device_system_endpoint_exact_contract() -> None:
+    async def scenario() -> None:
+        server, runtime, _ = _server()
+        async with TestClient(TestServer(server._create_app())) as client:
+            baseline = await client.post(
+                "/api/sync/update", headers=HEADERS, json=_settings_upload()
+            )
+            assert baseline.status == 200
+
+            system = system_settings(SERIAL)
+            system["coolStage"] = 1
+            accepted = await client.post("/api/device/system", headers=HEADERS, json=system)
+            assert accepted.status == 200
+            assert (await accepted.json())["data"] == {"last_update": runtime.settings_revision}
+            assert runtime.settings_snapshot is not None
+            assert runtime.settings_snapshot["system"]["coolStage"] == 1
+            # A changed local HVAC edit revokes full-monitor authority.
+            assert runtime.authoritative_control_monitor_seen is False
+
+            revision = runtime.settings_revision
+            wrong = await client.post(
+                "/api/device/system", headers=HEADERS, json={**system, "sn": "wrong"}
+            )
+            assert wrong.status == 400
+            assert runtime.settings_revision == revision
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_weather_units_fail_closed_and_bounds_require_a_healthy_forecast() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        observed_at = datetime.now(UTC)
+        runtime.async_set_outdoor_temperature(7.25, "Back garden", observed_at=observed_at)
+        forecast = {
+            "city": {"name": "Amherst", "country": "CA", "timezone": TEST_UTC_OFFSET},
+            "list": [
+                {
+                    "dt": int(observed_at.timestamp()),
+                    "temp": {"day": 11.0, "min": 2.0, "max": 11.0},
+                    "weather": [{"icon": "02d", "description": "partly cloudy"}],
+                }
+            ],
+        }
+        runtime.async_set_forecast(forecast, status="error")
+        hass = cast(FakeHass, server._hass)
+
+        async with TestClient(TestServer(server._create_app())) as client:
+            for query in ("&units=imperial", "&units=metric&units=metric", "&units="):
+                rejected = await client.get(
+                    f"/api/weather-current?sn={SERIAL}{query}", headers=HEADERS
+                )
+                assert rejected.status == 503
+
+            for _ in range(2):
+                current = await client.get(f"/api/weather-current?sn={SERIAL}", headers=HEADERS)
+                assert current.status == 200
+                main = (await current.json())["data"]["main"]
+                # An unhealthy cached forecast never supplies today's bounds.
+                assert main["temp_min"] == main["temp_max"] == 7.25
+            assert hass.executor_jobs == 1
+
+            runtime.async_set_forecast(forecast, status="ok")
+            imperial = await client.get(
+                f"/api/weather-forecast?sn={SERIAL}&units=imperial", headers=HEADERS
+            )
+            assert (await imperial.json())["data"] == {"list": []}
+            metric = await client.get(
+                f"/api/weather-forecast?sn={SERIAL}&units=metric", headers=HEADERS
+            )
+            assert len((await metric.json())["data"]["list"]) == 1
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_proxy_mode_rejects_direct_peers_and_direct_tls_ignores_stale_proxy() -> None:
+    async def scenario() -> None:
+        proxied, proxied_runtime, _ = _server(
+            thermostat_ip="127.0.0.1", trusted_proxy_ip="192.0.2.10"
+        )
+        async with TestClient(TestServer(proxied._create_app())) as client:
+            direct = await client.get("/", headers=HEADERS)
+            assert direct.status == 403
+        await proxied_runtime.async_shutdown()
+
+        direct_tls, direct_runtime, _ = _server(
+            thermostat_ip="127.0.0.1",
+            trusted_proxy_ip="192.0.2.10",
+            deployment_profile=DEPLOYMENT_PROFILE_DIRECT_TLS,
+        )
+        async with TestClient(TestServer(direct_tls._create_app())) as client:
+            accepted = await client.get("/", headers=HEADERS)
+            assert accepted.status == 200
+            spoofed = await client.get("/", headers={**HEADERS, "X-Forwarded-For": "192.0.2.99"})
+            assert spoofed.status == 200
+        await direct_runtime.async_shutdown()
 
     asyncio.run(scenario())

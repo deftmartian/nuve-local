@@ -50,7 +50,7 @@ from .const import (
 )
 from .contractor import contractor_logo_signature
 from .errors import ControlNotReadyError, PersistenceUnavailableError
-from .protobuf import ProtobufDecodeError, decode_event_payload, decode_monitor_payload
+from .protobuf import ProtobufDecodeError, decode_event_payload, decode_monitor_records
 from .protocol import (
     NuveProtocolError,
     parse_auto_mode_upload,
@@ -60,6 +60,7 @@ from .protocol import (
     parse_settings_upload,
     parse_system_settings_upload,
     render_current_sensors_ack,
+    render_device_settings_ack,
     render_revision_ack,
     render_settings_ack,
 )
@@ -71,6 +72,11 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _REQUEST_TOKEN_FINGERPRINT = web.RequestKey("nuve_token_fingerprint", str)
+_REQUEST_PREPARED_RESPONSE = web.RequestKey("nuve_prepared_response", web.StreamResponse)
+# Firmware route literals without a ``?sn=`` template; the serial travels in the
+# JSON body and is validated by each handler (a query serial must still match).
+_BODY_SERIAL_PATHS = frozenset({"/api/sync/update", "/api/device/settings", "/api/device/system"})
+_WEATHER_UNITS = "metric"
 
 
 async def _async_listener_certificate(
@@ -153,6 +159,15 @@ class NuveApiServer:
         self._contractor_logo_bytes = contractor_logo_bytes
         configured_hostname = str(config[CONF_API_HOSTNAME]).lower().rstrip(".")
         self._expected_hosts = {configured_hostname}
+        # Reverse-proxy mode is authoritative when a proxy is configured; a
+        # direct-TLS listener never honours a stale proxy option.
+        self._trusted_proxy_ip: str | None = (
+            config.get(CONF_TRUSTED_PROXY_IP) or None
+            if deployment_profile(config) != DEPLOYMENT_PROFILE_DIRECT_TLS
+            else None
+        )
+        self._zone_name: str | None = None
+        self._zone: ZoneInfo | None = None
         runtime.async_set_persistence_listener(self.async_save_candidate)
 
     @property
@@ -212,6 +227,7 @@ class NuveApiServer:
         app.router.add_post("/api/device/current-sensors", self._update_current_sensors)
         app.router.add_post("/api/device/current-stages", self._update_current_stages)
         app.router.add_post("/api/device/wifi-off", self._wifi_off)
+        app.router.add_post("/api/device/recovery-image", self._recovery_image)
         app.router.add_post("/api/monitor/data", self._monitor_data)
         app.router.add_post("/api/monitor/event", self._monitor_event)
         app.router.add_post("/api/monitor/report", self._monitor_report)
@@ -279,7 +295,7 @@ class NuveApiServer:
         if not is_allowed_source(
             peer_ip=peer_ip,
             thermostat_ip=self._config[CONF_THERMOSTAT_IP],
-            trusted_proxy_ip=self._config.get(CONF_TRUSTED_PROXY_IP),
+            trusted_proxy_ip=self._trusted_proxy_ip,
             forwarded_for=request.headers.getall("X-Forwarded-For", []),
         ):
             self._runtime.rejected_requests += 1
@@ -290,13 +306,18 @@ class NuveApiServer:
             raise web.HTTPBadRequest(text="unexpected host")
 
         self._runtime.count_endpoint(request.method, self._endpoint_count_path(request))
-        if request.path == "/":
+        if request.method == "GET" and request.path == "/":
+            # The unauthenticated connectivity probe; every other method on
+            # "/" falls through to the normal serial and token gates.
             return await handler(request)
 
-        if (
-            request.path != "/api/sync/update"
-            and request.query.get("sn") != self._config[CONF_SERIAL]
-        ):
+        query_serial = request.query.get("sn")
+        # Body-serial routes may omit ?sn= (their handlers require and check the
+        # JSON-body serial instead); a serial that is present must always match.
+        serial_in_body = (
+            query_serial is None and request.method == "POST" and request.path in _BODY_SERIAL_PATHS
+        )
+        if not serial_in_body and query_serial != self._config[CONF_SERIAL]:
             self._runtime.rejected_requests += 1
             raise web.HTTPNotFound(text="unknown thermostat")
 
@@ -347,10 +368,7 @@ class NuveApiServer:
                         self._config[CONF_TOKEN_SHA256] = presented_sha256
                         self._config.pop(CONF_PAIRING_DEADLINE, None)
                         self._runtime.async_set_paired()
-                        _LOGGER.info(
-                            "Learned bearer-token fingerprint for Nuve thermostat %s",
-                            self._runtime.serial,
-                        )
+                        _LOGGER.info("Learned the Nuve thermostat bearer-token fingerprint")
                         self._runtime.async_note_authenticated_contact(datetime.now(UTC))
                     return response
 
@@ -380,9 +398,21 @@ class NuveApiServer:
     async def _call_handler(self, request: web.Request, handler: Any) -> web.StreamResponse:
         """Run a validated route within the listener's resource limits."""
 
-        async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-            async with self._request_slots:
-                return await handler(request)
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+                async with self._request_slots:
+                    return await handler(request)
+        except TimeoutError:
+            prepared = request.get(_REQUEST_PREPARED_RESPONSE)
+            if prepared is not None and prepared.prepared:
+                # A command body was already written; its write-ahead journal
+                # and the runtime's send-failure handling own the outcome.
+                return prepared
+            _LOGGER.warning("Nuve request %s %s timed out", request.method, request.path)
+            return web.json_response(
+                {"success": False, "status": "unavailable"},
+                status=503,
+            )
 
     async def _root(self, request: web.Request) -> web.Response:
         return web.json_response({"success": True, "status": "ok", "connected": True})
@@ -472,7 +502,7 @@ class NuveApiServer:
 
     async def _update_settings(self, request: web.Request) -> web.Response:
         if not self._logged_first_settings_upload:
-            _LOGGER.warning(
+            _LOGGER.info(
                 "Received authenticated Nuve full settings upload (%s bytes declared)",
                 request.content_length,
             )
@@ -513,6 +543,7 @@ class NuveApiServer:
         response = web.StreamResponse(status=200)
         response.content_type = "application/json"
         response.content_length = len(payload)
+        request[_REQUEST_PREPARED_RESPONSE] = response
         await response.prepare(request)
         await response.write(payload)
         await response.write_eof()
@@ -542,14 +573,19 @@ class NuveApiServer:
 
     async def _update_device_settings(self, request: web.Request) -> web.Response:
         return await self._update_partial_settings(
-            request, "settings", parse_device_settings_upload
+            request,
+            "settings",
+            lambda body: parse_device_settings_upload(body, serial=self._runtime.serial),
+            render_ack=render_device_settings_ack,
         )
 
     async def _update_system_settings(self, request: web.Request) -> web.Response:
+        # The complete system object always carries (and validates) its own sn.
         return await self._update_partial_settings(
             request,
             "system",
             lambda body: parse_system_settings_upload(body, serial=self._runtime.serial),
+            render_ack=render_revision_ack,
         )
 
     async def _update_partial_settings(
@@ -557,12 +593,18 @@ class NuveApiServer:
         request: web.Request,
         section: Literal["settings", "system"],
         parse: Callable[[Any], dict[str, Any]],
+        *,
+        render_ack: Callable[[str], dict[str, Any]],
     ) -> web.Response:
         body = await self._json_object(request)
         try:
             snapshot = parse(body)
         except NuveProtocolError as err:
             raise web.HTTPBadRequest(text=str(err)) from err
+        if "sn" not in request.query and "sn" not in snapshot:
+            # Neither the query nor the body identifies this thermostat.
+            self._runtime.rejected_requests += 1
+            raise web.HTTPNotFound(text="unknown thermostat")
         async with self._runtime.persistence_lock:
             received_at = datetime.now(UTC)
             try:
@@ -574,11 +616,11 @@ class NuveApiServer:
             await self._persist_and_commit(
                 candidate,
                 lambda: self._runtime.async_accept_partial_settings(
-                    full, prepared_revision=revision
+                    full, prepared_revision=revision, received_at=received_at
                 ),
                 family="settings",
             )
-        return web.json_response(_devapi_success_payload(render_revision_ack(revision)))
+        return web.json_response(_devapi_success_payload(render_ack(revision)))
 
     async def _update_current_sensors(self, request: web.Request) -> web.Response:
         body = await self._json_object(request)
@@ -611,20 +653,36 @@ class NuveApiServer:
         return body
 
     async def _wifi_off(self, request: web.Request) -> web.Response:
+        # Firmware reports {"manual_off": true|false}; it does not toggle the
+        # radio and its callback ignores the response. Accept only a real JSON
+        # boolean (never 0/1) and acknowledge without retaining it.
         body = await self._json_object(request)
-        if body != {"manual_off": False}:
+        if set(body) != {"manual_off"} or type(body["manual_off"]) is not bool:
             raise web.HTTPBadRequest(text="unexpected wifi-off request")
+        return web.json_response(_devapi_success_payload({}))
+
+    async def _recovery_image(self, request: web.Request) -> web.Response:
+        """Acknowledge and discard startup recovery-image reports to stop 10 s retries.
+
+        The firmware retries this report every 10 s without a cap until it is
+        acknowledged, and nothing in it is retained. Any authenticated JSON
+        object is therefore acknowledged, whatever its shape; only a body that
+        is not a JSON object at all is rejected.
+        """
+
+        await self._json_object(request)
+        _LOGGER.debug("Acknowledged and discarded Nuve recovery-image report")
         return web.json_response(_devapi_success_payload({}))
 
     async def _monitor_data(self, request: web.Request) -> web.Response:
         payload = await request.read()
         try:
-            state = decode_monitor_payload(payload, received_at=datetime.now(UTC))
+            states = decode_monitor_records(payload, received_at=datetime.now(UTC))
         except ProtobufDecodeError as err:
             _LOGGER.warning("Rejected malformed Nuve monitor payload: %s", err)
             raise web.HTTPBadRequest(text="malformed monitor payload") from err
         try:
-            await self._runtime.async_process_monitor_state(state)
+            await self._runtime.async_process_monitor_states(states)
         except PersistenceUnavailableError as err:
             raise web.HTTPServiceUnavailable(text="canonical persistence unavailable") from err
         return web.json_response(_devapi_success_payload({}))
@@ -665,23 +723,57 @@ class NuveApiServer:
             raise web.HTTPBadRequest(text="monitor report is missing data")
         return web.json_response(_devapi_success_payload({}))
 
+    @staticmethod
+    def _metric_units_requested(request: web.Request) -> bool:
+        """Return whether the firmware asked for the only units we can serve.
+
+        Every value is Celsius/metric. Firmware sends ``units=%1``; serving
+        Celsius numbers to any other units request would be silently wrong, so
+        anything except an omitted or exact ``metric`` value fails closed.
+        """
+
+        units = request.query.getall("units", [])
+        return not units or units == [_WEATHER_UNITS]
+
+    async def _async_local_zone(self) -> ZoneInfo | None:
+        """Return the HA time zone, resolving it off the event loop once per name."""
+
+        name = self._hass.config.time_zone
+        if name != self._zone_name:
+
+            def load() -> ZoneInfo | None:
+                try:
+                    return ZoneInfo(name)
+                except KeyError, ValueError, ZoneInfoNotFoundError:
+                    return None
+
+            self._zone = await self._hass.async_add_executor_job(load)
+            self._zone_name = name
+        return self._zone
+
     async def _weather_current(self, request: web.Request) -> web.Response:
         temperature_c = self._runtime.outdoor_temperature_c
-        if not self._runtime.outdoor_is_fresh or temperature_c is None:
+        observed_at = self._runtime.outdoor_observed_at
+        if (
+            not self._metric_units_requested(request)
+            or not self._runtime.outdoor_is_fresh
+            or temperature_c is None
+            or observed_at is None
+        ):
             return web.json_response({"success": False, "status": "unavailable"}, status=503)
 
         now = datetime.now(UTC)
-        assert self._runtime.outdoor_observed_at is not None
-        try:
-            zone = ZoneInfo(self._hass.config.time_zone)
-        except KeyError, ZoneInfoNotFoundError:
-            zone = None
+        zone = await self._async_local_zone()
         local_offset = now.astimezone(zone).utcoffset() if zone is not None else None
         # WeatherService consumes OpenWeather-compatible current conditions.
         # Missing numeric members silently convert to zero in Qt, so always
         # provide current-observation fallbacks for today's bounds.
         minimum = maximum = temperature_c
-        bounds = _forecast_today_bounds(self._runtime.forecast_payload, zone=zone, now=now)
+        bounds = (
+            _forecast_today_bounds(self._runtime.forecast_payload, zone=zone, now=now)
+            if self._runtime.forecast_healthy
+            else None
+        )
         if bounds is not None:
             minimum, maximum = bounds
         main: dict[str, Any] = {
@@ -692,7 +784,7 @@ class NuveApiServer:
         if self._runtime.outdoor_humidity_percent is not None:
             main["humidity"] = self._runtime.outdoor_humidity_percent
         data: dict[str, Any] = {
-            "dt": int(self._runtime.outdoor_observed_at.timestamp()),
+            "dt": int(observed_at.timestamp()),
             "name": self._runtime.outdoor_location_name,
             "main": main,
             "timezone": int(local_offset.total_seconds()) if local_offset else 0,
@@ -716,7 +808,11 @@ class NuveApiServer:
         # slot and resets the retry interval, so it remains the fail-closed
         # response whenever HA has no fully validated cached snapshot.
         payload = self._runtime.forecast_payload
-        if not self._runtime.forecast_healthy or payload is None:
+        if (
+            not self._metric_units_requested(request)
+            or not self._runtime.forecast_healthy
+            or payload is None
+        ):
             payload = {"list": []}
         else:
             payload = firmware_forecast_payload(payload)
@@ -727,6 +823,11 @@ class NuveApiServer:
             _LOGGER.debug(
                 "Nuve thermostat requested the intentionally unsupported private "
                 "client-identity endpoint"
+            )
+        elif request.method == "GET" and request.path == "/api/sync/perftest/schedule":
+            _LOGGER.debug(
+                "Nuve thermostat requested the intentionally unsupported "
+                "performance-test schedule endpoint"
             )
         else:
             _LOGGER.warning(

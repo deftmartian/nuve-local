@@ -8,13 +8,13 @@ from typing import Any
 from homeassistant.components.button import ButtonEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .data import NuveConfigEntry
 from .entity import NuveEntity
-from .errors import ControlNotReadyError
+from .errors import ControlNotReadyError, PersistenceUnavailableError
 from .runtime import NuveRuntime
 
 
@@ -63,4 +63,11 @@ class NuveBaselineCaptureButton(NuveEntity, ButtonEntity):
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="bootstrap_not_ready",
+            ) from err
+        except PersistenceUnavailableError as err:
+            # Arming is journaled before it takes effect; a storage failure is
+            # an operational error, reported like every other control failure.
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="control_failed",
             ) from err

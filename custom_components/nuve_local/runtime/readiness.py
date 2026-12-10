@@ -27,6 +27,8 @@ class RuntimeReadiness(RuntimeState):
 
         if canonical_reason := self.canonical_response_block_reason:
             return canonical_reason
+        if self.recovery_resync_required:
+            return "recovery_resync_required"
         if not self.state.available:
             return "device_unavailable"
         if not self.has_auto_mode_baseline:
@@ -51,6 +53,11 @@ class RuntimeReadiness(RuntimeState):
             and last_monitor_upload < self.last_settings_upload
         ):
             return "settings_newer_than_monitor"
+        if (
+            self.last_auto_mode_upload is not None
+            and last_monitor_upload < self.last_auto_mode_upload
+        ):
+            return "auto_newer_than_monitor"
         if not self._live_state_matches_baselines():
             return "baseline_mismatch"
         return None
@@ -193,8 +200,15 @@ class RuntimeReadiness(RuntimeState):
         )
 
     def _effective_technician_url(self) -> str | None:
-        """Use a configured QR target only after baseline capture is complete."""
+        """Use a configured QR target only after baseline capture is complete.
 
-        if self.has_settings_baseline and valid_technician_url(self.contractor_url):
-            return self.contractor_url
+        ``contractor_url`` is an optional override: when it is unset or blank the
+        attested stock URL is echoed unchanged. Sending an empty ``qr_url`` would
+        wipe the device's Technician Access URL. Only the stock URL itself may be
+        legitimately empty, when commissioning verified it as empty.
+        """
+
+        override = self.contractor_url
+        if self.has_settings_baseline and override and valid_technician_url(override):
+            return override
         return self.bootstrap_technician_url

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, ClassVar, Never
 
 from homeassistant.components.climate import (
@@ -19,8 +20,16 @@ from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.temperature import display_temp
+from homeassistant.util.unit_conversion import TemperatureConverter
 
-from .commands import validated_command_celsius
+from .commands import (
+    FAHRENHEIT_GRID,
+    TemperatureGrid,
+    device_temperature_grid,
+    nearest_grid_stop_celsius,
+    validated_command_celsius,
+)
 from .const import (
     DOMAIN,
     MAX_AUTO_TEMPERATURE,
@@ -75,7 +84,6 @@ class NuveClimate(NuveEntity, ClimateEntity):
         | ClimateEntityFeature.FAN_MODE
     )
     _attr_fan_modes: ClassVar[list[str]] = list(HA_TO_NUVE_FAN_MODE)
-    _attr_target_temperature_step = TARGET_TEMPERATURE_STEP
 
     def __init__(self, runtime: NuveRuntime) -> None:
         super().__init__(runtime)
@@ -86,20 +94,87 @@ class NuveClimate(NuveEntity, ClimateEntity):
         return self._runtime.state.current_temperature
 
     @property
-    def min_temp(self) -> float:
-        """Expose the active firmware range for normal or Auto mode."""
+    def _uses_fahrenheit(self) -> bool:
+        """Return whether Home Assistant presents and submits Fahrenheit."""
 
+        hass = getattr(self, "hass", None)
         return (
-            MIN_AUTO_TEMPERATURE if self.hvac_mode == HVACMode.HEAT_COOL else MIN_TARGET_TEMPERATURE
+            hass is not None and hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT
         )
 
     @property
-    def max_temp(self) -> float:
-        """Expose the active firmware range for normal or Auto mode."""
+    def _command_grid(self) -> tuple[TemperatureGrid, ...]:
+        """Return the device's own slider grid, from its ``temperatureUnit``.
 
-        return (
-            MAX_AUTO_TEMPERATURE if self.hvac_mode == HVACMode.HEAT_COOL else MAX_TARGET_TEMPERATURE
-        )
+        The wire setpoint follows the thermostat's display unit: whole
+        Fahrenheit only when the device itself shows Fahrenheit (1), and the
+        live-proven whole-Celsius grid otherwise (0 or unknown).
+        """
+
+        return device_temperature_grid(self._runtime.setting("settings", "temperatureUnit"))
+
+    @property
+    def _display_matches_grid(self) -> bool:
+        """Return whether HA's display unit is the device grid's unit."""
+
+        return self._uses_fahrenheit == (self._command_grid == FAHRENHEIT_GRID)
+
+    @property
+    def target_temperature_step(self) -> float:
+        """Step one device grid stop in Home Assistant's display unit."""
+
+        if self._display_matches_grid:
+            return TARGET_TEMPERATURE_STEP
+        # Whole Celsius is 1.8 F apart; whole Fahrenheit is 5/9 C apart. Either
+        # step moves a displayed stop onto the next device stop when snapped.
+        return _CELSIUS_STOP_IN_FAHRENHEIT if self._uses_fahrenheit else _FAHRENHEIT_STOP_IN_CELSIUS
+
+    def _firmware_range(self) -> tuple[float, float]:
+        if self.hvac_mode == HVACMode.HEAT_COOL:
+            return MIN_AUTO_TEMPERATURE, MAX_AUTO_TEMPERATURE
+        return MIN_TARGET_TEMPERATURE, MAX_TARGET_TEMPERATURE
+
+    @property
+    def min_temp(self) -> float:
+        """Expose the lowest firmware-range stop on the device grid.
+
+        On a Fahrenheit device, 18 C (64.4 F) is not a stop: the first one is
+        65 F, computed with Home Assistant's own converter so its service range
+        check compares identical floats. When Home Assistant displays the other
+        unit, the stop is exposed as its displayed (rounded) value, which the
+        service then snaps back onto the device's nearest in-range stop.
+        """
+
+        return self._range_stop(self._firmware_range()[0], upward=True)
+
+    @property
+    def max_temp(self) -> float:
+        """Expose the highest firmware-range stop on the device grid."""
+
+        return self._range_stop(self._firmware_range()[1], upward=False)
+
+    def _range_stop(self, bound: float, *, upward: bool) -> float:
+        if self._command_grid == FAHRENHEIT_GRID:
+            fahrenheit = _to_fahrenheit(bound)
+            stop = (
+                math.ceil(fahrenheit - _STOP_TOLERANCE)
+                if upward
+                else math.floor(fahrenheit + _STOP_TOLERANCE)
+            )
+            celsius = _to_celsius(stop)
+        else:
+            celsius = float(
+                math.ceil(bound - _STOP_TOLERANCE)
+                if upward
+                else math.floor(bound + _STOP_TOLERANCE)
+            )
+        hass = getattr(self, "hass", None)
+        if self._display_matches_grid or hass is None:
+            return celsius
+        shown = display_temp(hass, celsius, UnitOfTemperature.CELSIUS, self.precision)
+        if shown is None:
+            return celsius
+        return _to_celsius(shown) if self._uses_fahrenheit else float(shown)
 
     @property
     def current_humidity(self) -> float | None:
@@ -180,29 +255,84 @@ class NuveClimate(NuveEntity, ClimateEntity):
             self._validation_error("combined_change_unsupported")
 
         if self.hvac_mode == HVACMode.HEAT_COOL:
-            if ATTR_TEMPERATURE in kwargs:
-                self._validation_error("invalid_auto_temperature")
-            low = kwargs.get(ATTR_TARGET_TEMP_LOW, self.native_target_temperature_low)
-            high = kwargs.get(ATTR_TARGET_TEMP_HIGH, self.native_target_temperature_high)
-            if low is None or high is None:
-                self._validation_error("auto_baseline_missing")
-            low = self._validated_auto_temperature(low)
-            high = self._validated_auto_temperature(high)
-            if low >= high:
-                self._validation_error("invalid_auto_range")
-            await self._run_control(
-                self._runtime.async_request_auto_mode_change(
-                    {"auto_temp_low": low, "auto_temp_high": high}
-                )
-            )
+            await self._async_set_auto_range(kwargs)
             return
 
         if ATTR_TARGET_TEMP_LOW in kwargs or ATTR_TARGET_TEMP_HIGH in kwargs:
             self._validation_error("range_requires_auto")
         if ATTR_TEMPERATURE not in kwargs:
             self._validation_error("temperature_required")
-        temperature = self._validated_temperature(kwargs[ATTR_TEMPERATURE])
+        requested = kwargs[ATTR_TEMPERATURE]
+        if self._shows_current(requested, self.native_target_temperature):
+            # Nothing to send, but an in-flight command, uncertainty, disabled
+            # control or active schedule must still surface as an error rather
+            # than as a silent success.
+            await self._run_control(self._runtime.async_assert_control_ready("settings"))
+            return
+        temperature = self._validated_command(
+            requested,
+            minimum=MIN_TARGET_TEMPERATURE,
+            maximum=MAX_TARGET_TEMPERATURE,
+            error_key="invalid_temperature",
+        )
         await self._run_control(self._runtime.async_request_settings_change({"temp": temperature}))
+
+    async def _async_set_auto_range(self, kwargs: dict[str, Any]) -> None:
+        """Change only the Auto bounds the user actually moved.
+
+        Home Assistant's frontend submits both bounds after rounding them to the
+        displayed precision. A bound that still shows its current value keeps the
+        exact device-originated number (for example a Fahrenheit-derived
+        23.333... C on a Celsius instance) instead of being re-validated as new
+        input or nudged onto Home Assistant's grid.
+        """
+
+        if ATTR_TEMPERATURE in kwargs:
+            self._validation_error("invalid_auto_temperature")
+        resolved: dict[str, float] = {}
+        changes: dict[str, float] = {}
+        for key, attribute, current in (
+            ("auto_temp_low", ATTR_TARGET_TEMP_LOW, self.native_target_temperature_low),
+            ("auto_temp_high", ATTR_TARGET_TEMP_HIGH, self.native_target_temperature_high),
+        ):
+            requested = kwargs.get(attribute, current)
+            if requested is None:
+                self._validation_error("auto_baseline_missing")
+            if current is not None and self._shows_current(requested, current):
+                resolved[key] = current
+                continue
+            resolved[key] = changes[key] = self._validated_command(
+                requested,
+                minimum=MIN_AUTO_TEMPERATURE,
+                maximum=MAX_AUTO_TEMPERATURE,
+                error_key="invalid_auto_temperature",
+            )
+        if resolved["auto_temp_low"] >= resolved["auto_temp_high"]:
+            self._validation_error("invalid_auto_range")
+        if changes:
+            await self._run_control(self._runtime.async_request_auto_mode_change(changes))
+        else:
+            await self._run_control(self._runtime.async_assert_control_ready("auto"))
+
+    def _shows_current(self, requested: Any, current: float | None) -> bool:
+        """Return whether ``requested`` is the value Home Assistant already shows."""
+
+        if (
+            current is None
+            or isinstance(requested, bool)
+            or not isinstance(requested, int | float)
+            or not math.isfinite(requested)
+        ):
+            return False
+        if math.isclose(requested, current, abs_tol=1e-9):
+            return True
+        hass = getattr(self, "hass", None)
+        if hass is None:
+            return False
+        precision = self.precision
+        return display_temp(hass, requested, UnitOfTemperature.CELSIUS, precision) == display_temp(
+            hass, current, UnitOfTemperature.CELSIUS, precision
+        )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         try:
@@ -225,28 +355,44 @@ class NuveClimate(NuveEntity, ClimateEntity):
             )
         )
 
-    @staticmethod
-    def _validated_temperature(value: Any) -> float:
-        try:
-            return validated_command_celsius(
-                value,
-                minimum=MIN_TARGET_TEMPERATURE,
-                maximum=MAX_TARGET_TEMPERATURE,
-            )
-        except ValueError:
-            NuveClimate._validation_error("invalid_temperature")
+    def _validated_command(
+        self, value: Any, *, minimum: float, maximum: float, error_key: str
+    ) -> float:
+        """Return the canonical-Celsius device-grid stop for one HA value.
 
-    @staticmethod
-    def _validated_auto_temperature(value: Any) -> float:
+        When Home Assistant displays the device's own unit, the value must be
+        an exact stop. Otherwise it is snapped to the device's nearest stop.
+        """
+
+        grid = self._command_grid
         try:
-            return validated_command_celsius(
-                value,
-                minimum=MIN_AUTO_TEMPERATURE,
-                maximum=MAX_AUTO_TEMPERATURE,
-            )
+            if self._display_matches_grid:
+                return validated_command_celsius(
+                    value, minimum=minimum, maximum=maximum, grids=grid
+                )
+            return nearest_grid_stop_celsius(value, minimum=minimum, maximum=maximum, grid=grid[0])
         except ValueError:
-            NuveClimate._validation_error("invalid_auto_temperature")
+            self._validation_error(error_key)
 
     @staticmethod
     def _validation_error(key: str) -> Never:
         raise ServiceValidationError(translation_domain=DOMAIN, translation_key=key)
+
+
+# Float slack when locating the grid stops just inside a Celsius range.
+_STOP_TOLERANCE = 1e-9
+# One device stop expressed in the other display unit (see target_temperature_step).
+_CELSIUS_STOP_IN_FAHRENHEIT = 1.8
+_FAHRENHEIT_STOP_IN_CELSIUS = 0.56
+
+
+def _to_fahrenheit(celsius: float) -> float:
+    return TemperatureConverter.convert(
+        celsius, UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT
+    )
+
+
+def _to_celsius(fahrenheit: float) -> float:
+    return TemperatureConverter.convert(
+        fahrenheit, UnitOfTemperature.FAHRENHEIT, UnitOfTemperature.CELSIUS
+    )

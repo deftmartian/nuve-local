@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -11,7 +12,6 @@ from homeassistant.components.climate import ATTR_TEMPERATURE
 from homeassistant.components.climate.const import HVACAction, HVACMode
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-import custom_components.nuve_local.runtime.rules as runtime_rules
 from custom_components.nuve_local.climate import NuveClimate
 from custom_components.nuve_local.models import NuveMode, NuveState
 from custom_components.nuve_local.runtime import NuveRuntime
@@ -111,11 +111,8 @@ def test_climate_rejects_unknown_fan_mode() -> None:
     asyncio.run(scenario())
 
 
-def test_climate_projects_requested_temperature_until_confirmation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_climate_projects_requested_temperature_until_confirmation() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         entity = NuveClimate(runtime)
         original = entity.native_target_temperature
@@ -133,6 +130,15 @@ def test_climate_projects_requested_temperature_until_confirmation(
         assert entity.native_target_temperature == 22.0
         assert entity.extra_state_attributes["control_status"] == "delivered"
 
+        # At the production 30 s skew, the coherent echo plus a delivery-second
+        # monitor record confirm; the echo alone keeps the request projected.
+        await asyncio.sleep(0.002)
+        echo = copy.deepcopy(runtime.settings_snapshot)
+        assert echo is not None
+        echo["temp"] = 22.0
+        accept_settings_snapshot(runtime, echo, received_at=datetime.now(UTC))
+        assert runtime.state.target_temperature == original
+        assert entity.native_target_temperature == 22.0
         await asyncio.sleep(0.002)
         confirmed_at = datetime.now(UTC)
         await runtime.async_process_monitor_state(
@@ -216,7 +222,7 @@ def test_climate_rejects_off_grid_temperature() -> None:
         entity = NuveClimate(runtime)
         assert entity.target_temperature_step == 1.0
         with pytest.raises(ServiceValidationError):
-            await entity.async_set_temperature(**{ATTR_TEMPERATURE: 21.5})
+            await entity.async_set_temperature(**{ATTR_TEMPERATURE: 22.5})
         with pytest.raises(ServiceValidationError):
             await entity.async_set_temperature(**{ATTR_TEMPERATURE: 21.23})
         await runtime.async_shutdown()

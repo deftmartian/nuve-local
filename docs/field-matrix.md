@@ -12,15 +12,19 @@ revision floors, and uncertain commands are saved privately; monitor and weather
 caches are runtime-only.
 
 Only one command may be active. Temperature, mode, and Auto changes need newer
-monitor data. Fan and display changes need a later complete Settings upload. HTTP
-success or a partial upload does not confirm a change.
+monitor data: a record beyond the 30 s device-clock skew margin, or a matching
+record from the delivery second onward combined with the coherent post-delivery
+upload echo, in either arrival order. Fan and display changes need a later complete
+Settings upload. HTTP success or a partial upload does not confirm a change; a
+partial preferences push that exactly echoes a delivered display command keeps
+monitor authority but still waits for that complete upload.
 
 ## Monitor and partial live state
 
 | Firmware source / field | Contract | Cadence / persistence | HA disposition / default | Write / confirmation | Remaining risk |
 | --- | --- | --- | --- | --- | --- |
 | Protobuf timestamp | UTC seconds; absent allowed | M / runtime | Used for freshness, H | None | Device clock skew bounded at command confirmation |
-| f2 `set_temperature` | float °C, accepted -50..100; HA writes whole values 18..30 | M; merged to Settings | climate target + sensor, N | Settings `temp`; newer monitor | Home QV4 changes its selected slider by exactly one display unit; Fahrenheit-derived device values retain precision |
+| f2 `set_temperature` | float °C, accepted -50..100; HA writes 18..30 °C on the device's own grid: whole °C when `settings.temperatureUnit` is 0, the exact °C of whole °F (65..86 °F) when it is 1 | M; merged to Settings | climate target + sensor, N | Settings `temp`; newer monitor, or a delivery-second monitor record plus the coherent post-delivery Settings echo in either order | Home QV4 changes its selected slider by exactly one display unit; Fahrenheit-derived device values retain precision; an HA display unit different from the device unit snaps to the device's nearest stop |
 | f3 `set_humidity` | float %RH, 0..100 | M; merged to Settings | target humidity sensor, N/RO | U | No proven HA write UX |
 | f4 `current_temperature_embedded` | float °C, -50..100 | M / runtime | climate current + sensor, N | None | Same rounded `displayCurrentTemp` source as Settings and current-sensors; source time prevents buffered rollback |
 | f5 `current_humidity_embedded` | float %RH, 0..100 | M / runtime | current humidity sensor, N | None | None known |
@@ -35,7 +39,7 @@ success or a partial upload does not confirm a change.
 | f14 system type | enum 0 none, 1 traditional, 2 heat pump, 3 cool-only, 4 heat-only, 5 dual fuel | M; compared with Settings | equipment type sensor, D | U | Installer write dependencies not proven |
 | f15 system mode | enum 0 none, 1 cool, 2 heat, 3 auto, 4 vacation, 5 off, 6 emergency heat | M; merged to Settings | climate mode/action, N | Settings `mode_id` for 1/2/3/5; newer monitor | Vacation/emergency heat RO |
 | f16 reported online | integer 0/1 | M / runtime | connectivity binary sensor, D | None | Authenticated contact is separate reachability evidence |
-| f17/f18 Auto low/high | float °C; device 4..33, HA whole values 4..32; low < high | M + Auto / Store | Auto sensors Off + climate range, N | Auto GET; newer monitor; reversible consecutive writes live-confirmed | Mode string/is_active are upload-only corroboration |
+| f17/f18 Auto low/high | float °C; device 4..33, HA writes 4..32 °C on the same device-unit grid as f2 (whole °C, or whole °F 40..89); low < high | M + Auto / Store | Auto sensors Off + climate range, N | Auto GET; newer monitor; reversible consecutive writes live-confirmed | Mode string/is_active are upload-only corroboration |
 | f19 schedule type | 0 sleep, 1 wake, 2 home, 3 away, 8 hold, 9 none | M / runtime | schedule enum + hold binary, N | U | Schedule CRUD contract not implemented |
 | `/device/current-sensors.current_temp` | numeric/string upload; response must be string | P / runtime | same current temperature, H duplicate | None | Request/response type asymmetry is exact; server receipt time is retained as provenance |
 | `/device/current-sensors.current_humidity` | numeric/string upload; response must be string | P / runtime | same humidity, H duplicate | None | Request/response type asymmetry is exact |
@@ -48,7 +52,7 @@ success or a partial upload does not confirm a change.
 | Settings upload / response field | Contract | Cadence / persistence | HA disposition / default | Write / confirmation | Remaining risk |
 | --- | --- | --- | --- | --- | --- |
 | `sn` | string identifier, exact match | S / Store | H | Never | Private identifier |
-| `temp` | finite °C, device 4..33; during an active schedule the upload may alternate between `requestedTemp` and the schedule projection | S / Store | climate target, N | Implemented; newer monitor remains effective-target authority during schedules | Normal HA command range intentionally narrower |
+| `temp` | finite °C, device 4..33; during an active schedule the upload may alternate between `requestedTemp` and the schedule projection | S / Store | climate target, N | Implemented on the `settings.temperatureUnit` grid; newer monitor remains effective-target authority during schedules | Normal HA command range intentionally narrower |
 | `humidity` | finite %RH 0..100 | S / Store | target humidity, N/RO | U | No proven control UX |
 | `current_temp`, `current_humidity`, `co2_id` | observational duplicates | S / Store | H | Never echoed as control evidence | Excluded from canonical-echo comparison; persisted room values are not restored as live telemetry |
 | `hold` | bool | S / Store | hold binary, N/RO | U | Server schedule semantics incomplete |
@@ -63,7 +67,7 @@ success or a partial upload does not confirm a change.
 | `settings.brightness` | integer 0..100 | S/P / Store | display-brightness number, C | Complete post-GET upload of all 14 settings fields; reversible 52→53→52 write live-confirmed | Saved screen brightness; distinct from backlight value |
 | `settings.brightness_mode` | integer 0/1, response projected to bool | S/P / Store | manual/adaptive select, C | Same full-settings path | Native setter receives the adaptive flag directly |
 | `settings.speaker` | integer 0..100 | S/P / Store | RO | U; a 50→49 request was not applied | The same test window produced unrelated target/unit drift, so no entity is exposed |
-| `settings.temperatureUnit` | integer 0/1; QV4 labels and the live physical display confirm 0 Celsius, 1 Fahrenheit on firmware 1.5.8 | S/P / Store | RO | D-negative | A 0→1 test later moved the target from 22 to 20 °C and activated cooling; Celsius/raw 0 and 22 °C were restored |
+| `settings.temperatureUnit` | integer 0/1; QV4 labels and the live physical display confirm 0 Celsius, 1 Fahrenheit on firmware 1.5.8 | S/P / Store | RO; selects the HA setpoint command grid (0 or unknown: whole °C; 1: whole °F) | D-negative | A 0→1 test later moved the target from 22 to 20 °C and activated cooling; Celsius/raw 0 and 22 °C were restored |
 | `settings.timeFormat` | integer 0/1; QV4 enum 12-hour/24-hour | S/P / Store | 12/24-hour select, D | Complete Settings owner; reversible 0→1→0 live-confirmed with unrelated state unchanged | Timezone and clock source are not exposed |
 | `settings.currentTimezone` | string | S/P / Store | RO | Static negative | Exact `setSettingsServer` does not consume this field; ZIP lookup owns automatic timezone mutation |
 | `settings.effectDst` | bool | S/P / Store | RO | Static negative | Exact server-reply handler does not apply this field |

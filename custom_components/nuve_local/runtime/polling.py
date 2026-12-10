@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -18,7 +19,7 @@ from ..protocol import (
 from ..trace import elapsed_ms
 from .monitor import RuntimeMonitor
 from .records import PendingCommand, ResponseSender, UncertainCommand, serialize_uncertainty
-from .rules import NO_SCHEDULE_TYPE, latest_revision
+from .rules import NO_SCHEDULE_TYPE, latest_revision, monitor_sample_is_post_queue
 
 
 class RuntimePolling(RuntimeMonitor):
@@ -44,7 +45,14 @@ class RuntimePolling(RuntimeMonitor):
                 return await self._async_serve_settings_bootstrap_locked(requested_at)
             if not self.canonical_response_safe:
                 return {}
-            if not self.canonical_live_consistency_ready:
+            if (
+                not self.canonical_live_consistency_ready
+                # A served reset turned the monitor publisher off: finish the
+                # pair with its wake before any other response, or telemetry
+                # would stay off until the next authority gap.
+                or self._monitor_resync_next == "wake"
+                or self._uncertainty_needs_full_monitor(requested_at)
+            ):
                 return await self._async_monitor_resync_response(
                     requested_at=requested_at,
                     response_sender=response_sender,
@@ -55,16 +63,16 @@ class RuntimePolling(RuntimeMonitor):
                 blocked = self._reject_blocked_pending(pending)
                 if blocked is not None:
                     return blocked
-                if not pending.delivered:
-                    await self._async_journal_delivery(pending, requested_at=requested_at)
-                    blocked = self._reject_blocked_pending(pending)
-                    if blocked is not None:
-                        return blocked
-                revision = require(pending.revision, "delivered command revision")
+                # canonical_response_safe proved both; resolve them before the
+                # write-ahead journal so no invariant can fail after it.
                 technician_url = require(self._effective_technician_url(), "technician URL")
                 temp_correction_version = require(
                     self.temp_correction_version, "temperature correction version"
                 )
+                blocked = await self._async_prepare_journal(pending, requested_at=requested_at)
+                if blocked is not None:
+                    return blocked
+                revision = require(pending.revision, "delivered command revision")
                 response = render_settings_response(
                     serial=self.serial,
                     revision=revision,
@@ -80,6 +88,9 @@ class RuntimePolling(RuntimeMonitor):
                 )
             if self.state.schedule_type != NO_SCHEDULE_TYPE:
                 return self._schedule_preserving_settings_response()
+            uncertain = self.uncertain_command
+            if uncertain is not None and uncertain.kind == "settings":
+                return self._uncertain_settings_echo(uncertain)
             return self._canonical_settings_response()
 
     async def async_get_auto_mode_response(
@@ -115,11 +126,9 @@ class RuntimePolling(RuntimeMonitor):
                 blocked = self._reject_blocked_pending(pending)
                 if blocked is not None:
                     return blocked
-                if not pending.delivered:
-                    await self._async_journal_delivery(pending, requested_at=requested_at)
-                    blocked = self._reject_blocked_pending(pending)
-                    if blocked is not None:
-                        return blocked
+                blocked = await self._async_prepare_journal(pending, requested_at=requested_at)
+                if blocked is not None:
+                    return blocked
                 response = render_auto_mode_response(
                     revision=require(pending.revision, "delivered command revision"),
                     settings=pending.payload,
@@ -130,14 +139,77 @@ class RuntimePolling(RuntimeMonitor):
                     requested_at=requested_at,
                     response_sender=response_sender,
                 )
+            uncertain = self.uncertain_command
+            if uncertain is not None and uncertain.kind == "auto":
+                # The Auto GET handler applies bounds by numeric difference, so a
+                # restored pre-command snapshot could revert a delivered command
+                # whatever its revision. Keep the chained fetch successful while
+                # supplying no bounds until full monitor evidence resolves it.
+                return render_auto_mode_bootstrap_response(
+                    revision=self._uncertain_echo_revision(
+                        require(self.auto_mode_revision, "Auto revision"), uncertain
+                    )
+                )
             return self._canonical_auto_mode_response()
 
-    def _canonical_settings_response(self) -> dict[str, Any]:
+    def _uncertainty_needs_full_monitor(self, requested_at: datetime) -> bool:
+        """Return whether an idle uncertainty waits on a full monitor snapshot.
+
+        Temperature, mode and Auto outcomes resolve only from a full monitor
+        record newer than the evidence boundary. Firmware creates one only on
+        the monitor publisher's false-to-true transition; the canonical or
+        uncertain echo repeats an already-run ``push_live_data`` pair that the
+        firmware ignores, so on its own it could wait for the hourly snapshot.
+        Once the boundary plus clock skew has passed, cycle the non-applying
+        reset/wake pair (fresh ``command_time`` each wake) until one arrives.
+        Fan, backlight and preference outcomes keep the uncertain echo, whose
+        follow-up full Settings upload is their evidence.
+        """
+
+        uncertain = self.uncertain_command
+        if uncertain is None or self._pending_command is not None:
+            return False
+        if uncertain.kind == "settings" and not set(uncertain.desired) <= {"temp", "mode_id"}:
+            return False
+        boundary = uncertain.evidence_boundary()
+        return boundary is not None and monitor_sample_is_post_queue(requested_at, boundary)
+
+    @staticmethod
+    def _uncertain_echo_revision(current: str, uncertain: UncertainCommand) -> str:
+        """Return a revision the firmware cannot treat as newer than the command.
+
+        Firmware applies desired state only for a strictly newer ``last_update``.
+        Monitor merges or partial uploads can advance the family revision past
+        the uncertain command while its baseline still holds pre-command values;
+        echoing at the pre-command revision keeps that baseline inert.
+        """
+
+        prior = uncertain.prior_revision
+        return min(current, prior) if prior is not None else current
+
+    def _uncertain_settings_echo(self, uncertain: UncertainCommand) -> dict[str, Any]:
+        """Answer a Settings poll without reverting a possibly delivered command.
+
+        A same-or-older revision applies nothing, yet the firmware's GET handler
+        still uploads its complete settings, which is the only device evidence for
+        fan, backlight and preference commands. Journals restored without their
+        pre-command revision fall back to the non-applying wake response.
+        """
+
+        if uncertain.prior_revision is None:
+            return self._schedule_preserving_settings_response()
+        return self._canonical_settings_response(
+            revision=self._uncertain_echo_revision(
+                require(self.settings_revision, "settings revision"), uncertain
+            )
+        )
+
+    def _canonical_settings_response(self, *, revision: str | None = None) -> dict[str, Any]:
         """Render the saved device state after the metadata checks pass."""
 
         return render_settings_response(
             serial=self.serial,
-            revision=require(self.settings_revision, "settings revision"),
+            revision=revision or require(self.settings_revision, "settings revision"),
             settings=self._with_live_data_command(
                 require(self.settings_snapshot, "settings baseline")
             ),
@@ -272,6 +344,8 @@ class RuntimePolling(RuntimeMonitor):
             desired=copy.deepcopy(pending.desired),
             delivered_at=None,
             revision=revision,
+            journaled_at=datetime.now(UTC),
+            prior_revision=current,
         )
         candidate = self.persistent_baselines()
         candidate[floor_key] = revision
@@ -286,6 +360,94 @@ class RuntimePolling(RuntimeMonitor):
             self._notify_listeners()
 
         await self.async_persist_and_commit(candidate, commit_delivery)
+
+    async def _async_prepare_journal(
+        self, pending: PendingCommand, *, requested_at: datetime
+    ) -> dict[str, Any] | None:
+        """Make the write-ahead journal durable and current before any send.
+
+        A command whose body has not been sent with a recorded boundary
+        (``delivered_at is None``) needs a journal time no earlier than this
+        send. That covers a first delivery and a request that was cancelled
+        after journaling but before writing its body: re-sending under the old
+        ``journaled_at`` would let evidence from before this send look newer
+        than the write-ahead horizon.
+        """
+
+        if not pending.delivered:
+            await self._async_journal_delivery(pending, requested_at=requested_at)
+        elif pending.delivered_at is None:
+            await self._async_refresh_unsent_journal(pending)
+        else:
+            return None
+        return await self._async_withdraw_unsent_if_blocked(pending)
+
+    async def _async_refresh_unsent_journal(self, pending: PendingCommand) -> None:
+        """Durably move an unsent journal's write-ahead time to now."""
+
+        journaled = self._journaled_uncertainty(pending)
+        journaled_at = datetime.now(UTC)
+        uncertainty = (
+            replace(journaled, journaled_at=journaled_at, desired=copy.deepcopy(journaled.desired))
+            if journaled is not None
+            else UncertainCommand(
+                kind=pending.kind,
+                desired=copy.deepcopy(pending.desired),
+                delivered_at=None,
+                revision=pending.revision,
+                journaled_at=journaled_at,
+            )
+        )
+        candidate = self.persistent_baselines()
+        candidate["uncertain_command"] = serialize_uncertainty(uncertainty)
+
+        def commit_refresh() -> None:
+            self.uncertain_command = uncertainty
+            self._notify_listeners()
+
+        await self.async_persist_and_commit(candidate, commit_refresh)
+        self._tracer.record("command_delivery", family=pending.kind, result="journal_refreshed")
+
+    def _journaled_uncertainty(self, pending: PendingCommand) -> UncertainCommand | None:
+        """Return the write-ahead record belonging to this pending command."""
+
+        uncertain = self.uncertain_command
+        if (
+            uncertain is not None
+            and uncertain.kind == pending.kind
+            and uncertain.revision == pending.revision
+        ):
+            return uncertain
+        return None
+
+    async def _async_withdraw_unsent_if_blocked(
+        self, pending: PendingCommand
+    ) -> dict[str, Any] | None:
+        """Undo a write-ahead journal when a gate closed before any byte was sent.
+
+        Readiness can change while the journal write is awaited (for example the
+        liveness timer). No response body has been written, so the command is
+        withdrawn as not-ready and its uncertainty record is durably removed
+        rather than locking control out for a command that never left.
+        """
+
+        if self.schedule_authority_block_reason is None and self.can_enable_control:
+            return None
+        candidate = self.persistent_baselines()
+        journaled = self._journaled_uncertainty(pending)
+        if journaled is not None:
+            candidate.pop("uncertain_command", None)
+
+        def commit_withdrawal() -> None:
+            pending.delivered = False
+            pending.delivered_at = None
+            if journaled is not None and self.uncertain_command is journaled:
+                self.uncertain_command = None
+            self._notify_listeners()
+
+        await self.async_persist_and_commit(candidate, commit_withdrawal)
+        self._tracer.record("command_delivery", family=pending.kind, result="withdrawn_unsent")
+        return self._reject_blocked_pending(pending)
 
     async def _async_deliver_pending_response(
         self,
@@ -308,7 +470,16 @@ class RuntimePolling(RuntimeMonitor):
             return blocked
 
         if response_sender is not None:
-            await response_sender(copy.deepcopy(response))
+            try:
+                await response_sender(copy.deepcopy(response))
+            except BaseException:
+                # Some or all of the body may have reached the thermostat. Keep
+                # the durable write-ahead journal, but withdraw the command so a
+                # later poll never silently re-sends it; the journal horizon
+                # lets strictly newer device evidence resolve the uncertainty.
+                self._tracer.record("command_delivery", family=pending.kind, result="send_failed")
+                self._complete_pending("outcome_uncertain")
+                raise
             delivered_at = datetime.now(UTC)
         else:
             # Direct runtime callers are tests and internal probes; model an
@@ -323,11 +494,18 @@ class RuntimePolling(RuntimeMonitor):
         )
 
         if pending.delivered_at is None:
-            uncertainty = UncertainCommand(
-                kind=pending.kind,
-                desired=copy.deepcopy(pending.desired),
-                delivered_at=delivered_at,
-                revision=pending.revision,
+            journaled = self._journaled_uncertainty(pending)
+            uncertainty = (
+                replace(
+                    journaled, delivered_at=delivered_at, desired=copy.deepcopy(journaled.desired)
+                )
+                if journaled is not None
+                else UncertainCommand(
+                    kind=pending.kind,
+                    desired=copy.deepcopy(pending.desired),
+                    delivered_at=delivered_at,
+                    revision=pending.revision,
+                )
             )
             candidate = self.persistent_baselines()
             candidate["uncertain_command"] = serialize_uncertainty(uncertainty)
@@ -337,7 +515,13 @@ class RuntimePolling(RuntimeMonitor):
                 self.uncertain_command = uncertainty
                 self._notify_listeners()
 
-            await self.async_persist_and_commit(candidate, commit_delivery_boundary)
+            try:
+                await self.async_persist_and_commit(candidate, commit_delivery_boundary)
+            except PersistenceUnavailableError:
+                # The body was sent; the durable journal still carries its
+                # write-ahead horizon. Resolve the caller now instead of at timeout.
+                self._complete_pending("outcome_uncertain")
+                raise
 
         # The body may already have reached the thermostat. If any safety gate
         # changed during the send/final journal write, resolve the HA caller as

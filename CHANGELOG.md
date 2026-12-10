@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Acknowledge the thermostat's startup recovery-image report. Any JSON object is
+  now accepted and discarded, so the firmware no longer retries it every 10 seconds
+  without limit.
+- Log routine thermostat requests (recovery-image reports, the performance-test
+  schedule probe, the first full Settings upload) at debug or info level instead of
+  as warnings.
+- Confirm temperature, mode and Auto changes regardless of whether the thermostat's
+  monitor update or its Settings echo arrives first. Previously a monitor update
+  that arrived before the echo, within the 30-second clock-skew margin, left the
+  command "outcome uncertain".
+- Recover from an uncertain temperature, mode or Auto command by requesting a fresh
+  full monitor snapshot, instead of waiting up to an hour for the thermostat's next
+  scheduled one.
+- Send one-step backlight brightness and small hue changes. A tolerance meant for
+  monitor temperatures treated them as already applied and dropped them.
+- Use the thermostat's own display unit for setpoints: whole Fahrenheit only when
+  the thermostat shows Fahrenheit, whole Celsius otherwise. Home Assistant's unit
+  system now only changes how values are shown; a value entered in the other unit
+  snaps to the thermostat's nearest step.
+- Report an error, rather than silent success, when re-submitting the displayed
+  setpoint while a command is in flight, an outcome is uncertain, control is
+  disabled or a schedule is active.
+- Report Fahrenheit differentials (deadbands, thresholds) as temperature deltas so
+  they convert correctly.
+- Keep monitor authority when the thermostat's partial preferences push exactly
+  echoes a delivered display command.
+- Reverse-proxy mode is now strict: with a trusted proxy configured, the thermostat
+  must connect through it. IPv4-mapped IPv6 peers and a trailing dot in the API
+  hostname are handled.
+- Options flows can clear optional fields (contractor details, technician URL,
+  trusted proxy address) instead of silently keeping the previous value.
+- More Home Assistant weather conditions map to thermostat icons.
+
+### Storage and safety
+
+- Baselines recovered from the previous-good copy are resealed with a marker that
+  keeps control closed until the thermostat has sent both a complete Settings
+  upload and a full monitor snapshot. A failure while resealing no longer stops
+  setup; the session continues read-only.
+- Re-journal a command before re-sending it if an earlier request was cancelled
+  between journaling and sending, and always release the single command slot when
+  a timed-out request is cancelled.
+
 ## 0.0.7 - 2026-11-19
 
 ### Fixed

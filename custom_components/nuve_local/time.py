@@ -22,6 +22,8 @@ class NuveTimeDescription(TimeEntityDescription):
     """Describe one minute-resolution boundary of the night-mode interval."""
 
     settings_key: str
+    # The opposite boundary, which must name a different minute.
+    other_settings_key: str
 
 
 NIGHT_MODE_TIMES: tuple[NuveTimeDescription, ...] = (
@@ -30,12 +32,14 @@ NIGHT_MODE_TIMES: tuple[NuveTimeDescription, ...] = (
         translation_key="night_mode_start",
         entity_category=EntityCategory.CONFIG,
         settings_key="nightModeStart",
+        other_settings_key="nightModeEnd",
     ),
     NuveTimeDescription(
         key="night_mode_end",
         translation_key="night_mode_end",
         entity_category=EntityCategory.CONFIG,
         settings_key="nightModeEnd",
+        other_settings_key="nightModeStart",
     ),
 )
 
@@ -63,10 +67,13 @@ class NuveNightModeTime(NuveEntity, TimeEntity):
         self.entity_description = description
         self._attr_unique_id = f"{runtime.serial}_{description.key}"
 
+    def _setting_time(self, key: str) -> time | None:
+        value = self._runtime.setting("settings", key)
+        return time.fromisoformat(value) if isinstance(value, str) else None
+
     @property
     def native_value(self) -> time | None:
-        value = self._runtime.setting("settings", self.entity_description.settings_key)
-        return time.fromisoformat(value) if isinstance(value, str) else None
+        return self._setting_time(self.entity_description.settings_key)
 
     @property
     def available(self) -> bool:
@@ -77,6 +84,14 @@ class NuveNightModeTime(NuveEntity, TimeEntity):
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="invalid_night_mode_time",
+            )
+        # The device's night-mode page rejects an empty interval; say so instead
+        # of letting the runtime report a generic readiness failure.
+        other = self._setting_time(self.entity_description.other_settings_key)
+        if other is not None and (other.hour, other.minute) == (value.hour, value.minute):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="night_mode_times_equal",
             )
         await self._run_control(
             self._runtime.async_request_settings_change(

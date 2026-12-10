@@ -54,7 +54,9 @@ def accept_partial_settings(
     """Accept a partial upload through the same prepare-then-commit path the listener uses."""
 
     revision, _, full = runtime.prepare_partial_settings(section, snapshot, received_at=received_at)
-    return runtime.async_accept_partial_settings(full, prepared_revision=revision)
+    return runtime.async_accept_partial_settings(
+        full, prepared_revision=revision, received_at=received_at
+    )
 
 
 async def ready_runtime(
@@ -63,6 +65,10 @@ async def ready_runtime(
     firmware_version: str = "1.5.7.4",
     temp_correction_version: int = 1,
     current_temperature: float = 21.2,
+    mode_id: int = 2,
+    auto_low: float = 19.0,
+    auto_high: float = 23.0,
+    temperature_unit: int = 0,
 ) -> NuveRuntime:
     """Return a control-ready runtime built entirely through the listener's prepared paths."""
 
@@ -82,12 +88,20 @@ async def ready_runtime(
     )
     attach_memory_persistence(runtime)
     now = datetime.now(UTC)
-    accept_settings_snapshot(
-        runtime, settings_upload(runtime.serial, firmware_version=firmware_version), received_at=now
-    )
+    upload = settings_upload(runtime.serial, firmware_version=firmware_version)
+    upload["mode_id"] = mode_id
+    device_settings = upload["settings"]
+    assert isinstance(device_settings, dict)
+    device_settings["temperatureUnit"] = temperature_unit
+    accept_settings_snapshot(runtime, upload, received_at=now)
     accept_auto_mode_snapshot(
         runtime,
-        {"auto_temp_low": 19.0, "auto_temp_high": 23.0, "is_active": False, "mode": "heating"},
+        {
+            "auto_temp_low": auto_low,
+            "auto_temp_high": auto_high,
+            "is_active": False,
+            "mode": "heating",
+        },
         received_at=now,
     )
     runtime.async_note_authenticated_contact(now)
@@ -101,10 +115,10 @@ async def ready_runtime(
             current_temperature=current_temperature,
             target_temperature=21.5,
             target_humidity=40.0,
-            auto_temperature_low=19.0,
-            auto_temperature_high=23.0,
+            auto_temperature_low=auto_low,
+            auto_temperature_high=auto_high,
             system_type=NuveSystemType.HEAT_PUMP,
-            mode=NuveMode.HEAT,
+            mode=NuveMode(mode_id),
             schedule_type=9,
             records_received=1,
         )

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from custom_components.nuve_local.weather import (
     build_forecast_payload,
+    condition_weather,
     display_location_name,
     firmware_forecast_payload,
 )
@@ -81,8 +82,38 @@ def test_daily_forecast_is_converted_sorted_deduplicated_and_bounded() -> None:
                 "humidity": 70.0,
                 "weather": [{"icon": "02d", "description": "partly cloudy"}],
             },
+            {
+                "dt": 1786546800,
+                "temp": {"day": 18.33, "min": 10.0, "max": 18.33},
+                "weather": [{"icon": "50d", "description": "windy"}],
+            },
         ],
     }
+
+
+def test_every_standard_ha_condition_maps_to_an_existing_icon_family() -> None:
+    conditions = {
+        "clear-night": "01n",
+        "cloudy": "04d",
+        "exceptional": "50d",
+        "fog": "50d",
+        "hail": "13d",
+        "lightning": "11d",
+        "lightning-rainy": "11d",
+        "partlycloudy": "02d",
+        "pouring": "09d",
+        "rainy": "10d",
+        "snowy": "13d",
+        "snowy-rainy": "13d",
+        "sunny": "01d",
+        "windy": "50d",
+        "windy-variant": "04d",
+    }
+    for condition, icon in conditions.items():
+        item = condition_weather(condition)
+        assert item is not None and item["icon"] == icon, condition
+    assert condition_weather("windy", False) == {"icon": "50n", "description": "windy"}
+    assert condition_weather("not-a-condition") is None
 
 
 def test_today_uses_current_observation_for_a_missing_elapsed_high() -> None:
@@ -145,7 +176,7 @@ def test_forecast_fails_closed_without_complete_supported_rows() -> None:
                     "datetime": "2026-08-10",
                     "temperature": 20.0,
                     "templow": 10.0,
-                    "condition": "exceptional",
+                    "condition": "not-a-condition",
                 }
             ],
             temperature_unit="°C",

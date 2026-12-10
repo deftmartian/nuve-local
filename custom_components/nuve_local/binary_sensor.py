@@ -30,11 +30,6 @@ class NuveBinarySensorDescription(BinarySensorEntityDescription):
     availability: Literal["device", "value", "always"] = "value"
 
 
-def _hold_active(runtime: NuveRuntime) -> bool | None:
-    schedule_type = runtime.state.schedule_type
-    return None if schedule_type is None else schedule_type == 8
-
-
 def _system_bool(runtime: NuveRuntime, key: str) -> bool | None:
     """Return one already protocol-validated installer boolean."""
 

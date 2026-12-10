@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Iterator
+from dataclasses import fields, replace
 from datetime import UTC, datetime
 
 from .models import MonitorRecord, NuveMode, NuveState, NuveSystemType
@@ -80,13 +81,23 @@ def iter_fields(data: bytes) -> Iterator[tuple[int, int, int | bytes]]:
 
 
 def _decode_timestamp(data: bytes) -> datetime | None:
+    """Decode a ``google.protobuf.Timestamp``'s int64 seconds.
+
+    The whole submessage is scanned: protobuf scalars are last-one-wins, and
+    seconds are two's-complement int64 exactly as ``_validate_event_timestamp``
+    reads them. Firmware emits whole seconds, so nanos are ignored.
+    """
+
+    seconds: int | None = None
     for field_number, wire_type, value in iter_fields(data):
         if field_number == 1 and wire_type == 0 and isinstance(value, int):
-            try:
-                return datetime.fromtimestamp(value, tz=UTC)
-            except OverflowError, OSError, ValueError:
-                return None
-    return None
+            seconds = _decode_int64(value)
+    if seconds is None:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, tz=UTC)
+    except OverflowError, OSError, ValueError:
+        return None
 
 
 def _validate_event_timestamp(data: bytes) -> None:
@@ -135,8 +146,10 @@ def _validate_event(data: bytes) -> None:
         else:
             raise ProtobufDecodeError("event contains an unsupported field")
 
-    if 1 not in seen or 2 not in seen:
-        raise ProtobufDecodeError("event is missing its timestamp or name")
+    # proto3 omits a scalar equal to its default, so an absent EventNameType is
+    # the defined value 0 (NONE). The Timestamp message itself is required.
+    if 1 not in seen:
+        raise ProtobufDecodeError("event is missing its timestamp")
 
 
 def decode_event_payload(payload: bytes) -> int:
@@ -175,8 +188,14 @@ def decode_record(data: bytes) -> MonitorRecord:
     return MonitorRecord(timestamp=timestamp, fixed32=fixed32, varints=varints)
 
 
-def decode_monitor_payload(payload: bytes, *, received_at: datetime) -> NuveState:
-    """Decode a Nuve monitor envelope into the latest merged state."""
+def decode_monitor_records(payload: bytes, *, received_at: datetime) -> list[NuveState]:
+    """Decode a monitor envelope into one state per record, in upload order.
+
+    Records are not flattened: a full-sync record taken before a command was
+    delivered must keep its own timestamp rather than inherit a later sparse
+    record's. A sparse record without a timestamp inherits only an *earlier*
+    record's time; a full-sync record resets state and inherits nothing.
+    """
 
     records: list[MonitorRecord] = []
     for field_number, wire_type, value in iter_fields(payload):
@@ -185,19 +204,88 @@ def decode_monitor_payload(payload: bytes, *, received_at: datetime) -> NuveStat
     if not records:
         raise ProtobufDecodeError("monitor envelope contains no field-1 records")
 
-    fixed32: dict[int, float] = {}
-    varints: dict[int, int] = {}
-    sample_time: datetime | None = None
-    is_sync = False
+    states: list[NuveState] = []
+    previous_time: datetime | None = None
     for record in records:
-        if record.varints.get(13) == 1:
-            fixed32.clear()
-            varints.clear()
-            is_sync = True
-        fixed32.update(record.fixed32)
-        varints.update(record.varints)
-        if record.timestamp is not None:
-            sample_time = record.timestamp
+        is_sync = record.varints.get(13) == 1
+        sample_time = record.timestamp
+        if sample_time is None and not is_sync:
+            sample_time = previous_time
+        previous_time = sample_time
+        states.append(
+            _record_state(record, received_at=received_at, sample_time=sample_time, is_sync=is_sync)
+        )
+    return states
+
+
+def decode_monitor_payload(payload: bytes, *, received_at: datetime) -> NuveState:
+    """Fold a monitor envelope into one summary state (diagnostics and tests).
+
+    The runtime consumes ``decode_monitor_records`` so causality is preserved
+    per record. This fold applies the same rules: a full sync resets every
+    field including its time, and a later implausible or omitted value never
+    replaces an earlier valid one.
+    """
+
+    states = decode_monitor_records(payload, received_at=received_at)
+    merged = states[0]
+    for state in states[1:]:
+        if state.monitor_is_sync:
+            merged = state
+            continue
+        updates = {
+            item.name: getattr(state, item.name)
+            for item in fields(NuveState)
+            if item.name in _MONITOR_VALUE_FIELDS
+            and (getattr(state, item.name) is not None or item.name in state.cleared_fields)
+        }
+        merged = replace(
+            merged,
+            **updates,
+            sample_time=state.sample_time or merged.sample_time,
+            cleared_fields=state.cleared_fields,
+        )
+    return replace(
+        merged,
+        monitor_is_sync=any(state.monitor_is_sync for state in states),
+        records_received=len(states),
+    )
+
+
+_MONITOR_VALUE_FIELDS = frozenset(
+    {
+        "target_temperature",
+        "target_humidity",
+        "current_temperature",
+        "current_humidity",
+        "mcu_temperature",
+        "air_pressure",
+        "air_quality_level",
+        "cooling_stage",
+        "heating_stage",
+        "fan_active",
+        "led_active",
+        "system_type",
+        "mode",
+        "online",
+        "auto_temperature_low",
+        "auto_temperature_high",
+        "schedule_type",
+    }
+)
+
+
+def _record_state(
+    record: MonitorRecord,
+    *,
+    received_at: datetime,
+    sample_time: datetime | None,
+    is_sync: bool,
+) -> NuveState:
+    """Promote one record's descriptor-confirmed fields into a state."""
+
+    fixed32 = record.fixed32
+    varints = record.varints
 
     def plausible(field_number: int, low: float, high: float) -> float | None:
         value = fixed32.get(field_number)
@@ -238,5 +326,8 @@ def decode_monitor_payload(payload: bytes, *, received_at: datetime) -> NuveStat
         # as 0/1/2/3/8/9. Values 4..7 are not named wire states.
         schedule_type=enum_int(19, frozenset({0, 1, 2, 3, 8, 9})),
         monitor_is_sync=is_sync,
-        records_received=len(records),
+        records_received=1,
+        # Zero is the firmware's missing/unready sensor sentinel. An explicit
+        # 0.0 pressure must clear a stale reading rather than look "omitted".
+        cleared_fields=(frozenset({"air_pressure"}) if fixed32.get(7) == 0.0 else frozenset()),
     )

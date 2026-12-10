@@ -59,8 +59,7 @@ class PersistenceTransactions:
         started_at = datetime.now(UTC)
         self.tracer.record("persistence", family=family, result="started", at=started_at)
         if self.listener is None:
-            self.healthy = False
-            self.fault_latched = True
+            self.latch_fault()
             self.tracer.record_elapsed(
                 "persistence", started_at, family=family, result="unavailable"
             )
@@ -82,16 +81,24 @@ class PersistenceTransactions:
                 ) from outer_cancel
             # The filesystem operation can continue after cancellation. Wait for
             # a definite result so runtime and disk cannot diverge silently.
+            # Keep the write shielded: awaiting the task directly would forward
+            # a second cancellation into it and abandon the write mid-flight.
             try:
-                await task
-            except asyncio.CancelledError as inner_cancel:
-                self.latch_fault()
-                self.tracer.record_elapsed(
-                    "persistence", started_at, family=family, result="cancelled"
-                )
-                raise PersistenceUnavailableError(
-                    "canonical persistence task was cancelled"
-                ) from inner_cancel
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.done() or task.cancelled():
+                    # A repeated cancellation leaves the durable outcome unknown.
+                    # Latch fail-closed, but propagate the caller's cancellation
+                    # rather than disguising it as a storage error.
+                    task.add_done_callback(_consume_task_result)
+                    self.latch_fault()
+                    self.tracer.record_elapsed(
+                        "persistence", started_at, family=family, result="cancelled"
+                    )
+                    raise
+                # The write finished in the same loop turn as the cancellation.
+                if (err := task.exception()) is not None:
+                    self._fail_exception(err, started_at, family)
             except Exception as err:
                 self._fail(err, started_at, family)
             self.tracer.record_elapsed(
@@ -101,6 +108,15 @@ class PersistenceTransactions:
         except Exception as err:
             self._fail(err, started_at, family)
         self.tracer.record_elapsed("persistence", started_at, family=family, result="committed")
+
+    def _fail_exception(
+        self, err: BaseException, started_at: datetime, family: CommandKind | None
+    ) -> NoReturn:
+        """Route a task's stored failure through the same latch as a raised one."""
+
+        if isinstance(err, Exception):
+            self._fail(err, started_at, family)
+        raise err
 
     def _fail(self, err: Exception, started_at: datetime, family: CommandKind | None) -> NoReturn:
         """Latch, log and trace a storage failure, then raise the safe error."""
@@ -129,6 +145,9 @@ class PersistenceTransactions:
         try:
             await self.persist_candidate(candidate, family=family)
         except asyncio.CancelledError:
+            if self.fault_latched:
+                # The durable outcome is unknown; never expose the transition.
+                raise
             cancelled = True
         try:
             commit()
@@ -136,8 +155,25 @@ class PersistenceTransactions:
             # The candidate is durable but the in-memory transition is not. No
             # canonical response is safe until a reload reconciles from disk.
             self.latch_fault()
+            _LOGGER.error(
+                "Nuve canonical state was persisted but could not be applied (%s); reload required",
+                type(err).__name__,
+            )
+            self.tracer.record("persistence", family=family, result="commit_failed")
             raise PersistenceUnavailableError("canonical commit requires reload") from err
         if not self.fault_latched:
             self.healthy = True
         if cancelled:
             raise asyncio.CancelledError
+
+
+def _consume_task_result(task: asyncio.Task[None]) -> None:
+    """Retrieve an abandoned persistence task's outcome so it is never unhandled."""
+
+    if task.cancelled():
+        return
+    if (err := task.exception()) is not None:
+        _LOGGER.error(
+            "Nuve persistence finished after its caller was cancelled (%s)",
+            type(err).__name__,
+        )

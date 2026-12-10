@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import tomllib
@@ -62,6 +63,99 @@ def test_english_translation_matches_source_strings() -> None:
     )
 
     assert translation == strings
+
+
+_HA_ERRORS = frozenset({"ServiceValidationError", "HomeAssistantError"})
+
+
+def _call_name(node: ast.Call) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _raised_translation_keys() -> dict[str, set[str]]:
+    """Return every exception translation key the integration can raise, by file.
+
+    Literal ``translation_key="..."`` arguments of HA error constructors are
+    collected directly. Keys routed through a helper are collected too: the
+    first argument of ``_validation_error(...)``, ``invalid_translation_key``
+    on entity descriptions, the climate validators' ``error_key`` argument,
+    and the string constants of the ``_CONTROL_ERRORS``
+    table and its ``control_failed`` fallback.
+    """
+
+    keys: dict[str, set[str]] = {}
+    for path in sorted((ROOT / "custom_components/nuve_local").rglob("*.py")):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        found: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = _call_name(node)
+                for keyword in node.keywords:
+                    if not isinstance(keyword.value, ast.Constant):
+                        continue
+                    if (
+                        (keyword.arg == "translation_key" and name in _HA_ERRORS)
+                        # Entity descriptions carry the key their error raises.
+                        or keyword.arg == "invalid_translation_key"
+                        # Climate validators forward the key to _validation_error.
+                        or keyword.arg == "error_key"
+                    ):
+                        found.add(keyword.value.value)
+                if name == "_validation_error" and node.args:
+                    argument = node.args[0]
+                    if isinstance(argument, ast.Constant):
+                        found.add(argument.value)
+            elif (
+                isinstance(node, ast.AnnAssign | ast.Assign)
+                and "_CONTROL_ERRORS" in ast.unparse(node)
+                and node.value is not None
+            ):
+                found.update(
+                    item.value
+                    for item in ast.walk(node.value)
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                )
+            elif isinstance(node, ast.Tuple) and any(
+                isinstance(item, ast.Name) and item.id == "HomeAssistantError" for item in node.elts
+            ):
+                found.update(
+                    item.value
+                    for item in node.elts
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                )
+        if found:
+            keys[str(path.relative_to(ROOT))] = found
+    return keys
+
+
+def test_every_raised_translation_key_has_an_exception_message() -> None:
+    raised = _raised_translation_keys()
+    every_key = set().union(*raised.values())
+    # The scan must see the literal and the helper-routed keys, or it proves nothing.
+    assert {"invalid_display_option", "night_mode_times_equal"} <= every_key
+    assert {"invalid_temperature", "temperature_required"} <= raised[
+        "custom_components/nuve_local/climate.py"
+    ]
+    assert {"control_not_ready", "control_failed"} <= raised[
+        "custom_components/nuve_local/entity.py"
+    ]
+    assert "invalid_display_brightness" in raised["custom_components/nuve_local/number.py"]
+    for relative in ("strings.json", "translations/en.json"):
+        exceptions = json.loads((ROOT / "custom_components/nuve_local" / relative).read_text())[
+            "exceptions"
+        ]
+        missing = {
+            f"{path}: {key}"
+            for path, keys in raised.items()
+            for key in keys
+            if "message" not in exceptions.get(key, {})
+        }
+        assert not missing, relative
 
 
 def test_public_markdown_links_resolve() -> None:

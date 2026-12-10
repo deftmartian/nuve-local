@@ -81,6 +81,9 @@ MAX_CONCURRENT_REQUESTS = 4
 MAX_UNKNOWN_ENDPOINT_KEYS = 32
 UNKNOWN_ENDPOINT_OVERFLOW_PATH = "/<other unsupported>"
 COMMAND_TIMEOUT_SECONDS = 75
+# Every authenticated firmware 1.5.8 DevApi request, including the Settings and
+# Auto polls that carry a command body, is abandoned by the thermostat after 20 s.
+DEVICE_HTTP_TIMEOUT_SECONDS = 20
 # In online mode the 1.5.x firmware emits sparse changes every ten seconds but
 # only forces an unchanged full snapshot once per hour. Keep a ten-minute
 # delivery margin around that firmware cadence. Command confirmation has its own
@@ -117,11 +120,21 @@ MAX_OUTDOOR_TEMPERATURE = 65.0
 # Celsius decimals. The exact reference firmware emits a 39 F disabled-vacation
 # minimum as 3.888... C, while 90 F is about 32.22 C. Preserve those exact values
 # rather than applying the narrower HA command grid at the ingestion boundary.
-MIN_DEVICE_TEMPERATURE = (39.0 - 32.0) * 5.0 / 9.0
+# Monitor telemetry carries the same value as protobuf float32, which rounds
+# 3.8888... down to 3.88888883590698; a JSON echo of that float32 can print as
+# 3.8888888. Allow exactly that representation error, and nothing materially
+# below the firmware floor.
+DEVICE_TEMPERATURE_REPRESENTATION_TOLERANCE = 1e-6
+MIN_DEVICE_TEMPERATURE = (39.0 - 32.0) * 5.0 / 9.0 - DEVICE_TEMPERATURE_REPRESENTATION_TOLERANCE
 MAX_DEVICE_TEMPERATURE = 33.0
 # The exact Home QV4 handlers increment/decrement the active setpoint slider by
-# one display unit. HA-originated canonical-Celsius commands remain restricted to
-# the live-proven whole-degree grid; device-originated values remain unquantized.
+# one display unit of the thermostat's own settings.temperatureUnit. HA-originated
+# canonical-Celsius commands follow that device grid: whole Celsius when the
+# device shows Celsius (0, the live-proven grid), and the exact Celsius conversion
+# of whole Fahrenheit when it shows Fahrenheit (1, e.g. 74 F as 23.333... C).
+# Home Assistant's own display unit only changes presentation: a value submitted
+# in the other unit snaps to the device's nearest in-range stop. Device-originated
+# values remain unquantized.
 TARGET_TEMPERATURE_STEP = 1.0
 FAN_MODE_IDS = frozenset({0, 1, 2})
 MIN_FAN_WORKING_PER_HOUR = 10

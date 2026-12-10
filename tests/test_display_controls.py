@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_HS_COLOR
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.nuve_local.errors import ControlNotReadyError, ControlStateChangedError
 from custom_components.nuve_local.light import FIXED_SHADE_HUE, NuveDisplayBacklight
@@ -136,6 +136,55 @@ def test_display_controls_are_confirmed_nonoptimistic_and_hvac_preserving() -> N
 
         await _deliver_and_confirm(runtime, light.async_turn_off())
         assert light.is_on is False
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_small_backlight_brightness_and_hue_steps_are_sent_and_confirmed_exactly() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime_158()
+        light = NuveDisplayBacklight(runtime)
+        await _deliver_and_confirm(
+            runtime,
+            light.async_turn_on(**{ATTR_BRIGHTNESS: 128, ATTR_HS_COLOR: (180.0, 100.0)}),
+        )
+        assert light.brightness == 128
+
+        # One HA brightness step is ~0.004 of the device's 0..1 value: it must
+        # be queued and delivered, not dropped as already-current.
+        response = await _deliver_and_confirm(
+            runtime, light.async_turn_on(**{ATTR_BRIGHTNESS: 129})
+        )
+        assert response["setting"]["backlight"]["value"] == 129 / 255
+        assert light.brightness == 129
+
+        response = await _deliver_and_confirm(
+            runtime, light.async_turn_on(**{ATTR_HS_COLOR: (182.0, 100.0)})
+        )
+        assert response["setting"]["backlight"]["hue"] == pytest.approx(182 / 360)
+        assert light.hs_color == pytest.approx((182.0, 100.0))
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_backlight_upload_off_by_a_small_step_does_not_confirm_the_command() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime_158()
+        light = NuveDisplayBacklight(runtime)
+        task = asyncio.create_task(light.async_turn_on(**{ATTR_BRIGHTNESS: 255 * 0.515}))
+        await asyncio.sleep(0)
+        await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        await asyncio.sleep(0.002)
+        upload = copy.deepcopy(runtime.settings_snapshot)
+        assert upload is not None
+        upload["backlight"]["value"] = 0.50
+        accept_settings_snapshot(runtime, upload, received_at=datetime.now(UTC))
+        with pytest.raises(HomeAssistantError):
+            await task
+        assert runtime.uncertain_command is None
+        assert runtime.authoritative_control_monitor_seen is False
         await runtime.async_shutdown()
 
     asyncio.run(scenario())

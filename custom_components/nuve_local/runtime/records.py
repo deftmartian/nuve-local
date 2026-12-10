@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from .rules import unsent_delivery_horizon
+
 CommandKind = Literal["settings", "auto"]
 ResponseSender = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -27,6 +29,10 @@ class PendingCommand:
     delivered: bool = False
     delivered_at: datetime | None = None
     coherent_echo_received_at: datetime | None = None
+    # Server receipt of a monitor record that matched ``desired`` from the
+    # delivery second onward but arrived before any coherent echo. Combined with
+    # a later coherent echo it confirms, so either arrival order works.
+    matching_monitor_received_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -39,6 +45,26 @@ class UncertainCommand:
     # no server-clock boundary has yet been established after its body was sent.
     delivered_at: datetime | None
     revision: str | None = None
+    # Server time at which the write-ahead journal was prepared. The body can
+    # only have been written after it, so ``unsent_delivery_horizon`` gives a
+    # sound causal boundary even when ``delivered_at`` was never recorded.
+    journaled_at: datetime | None = None
+    # The family revision before this command. Echoes rendered at or below it
+    # cannot apply on firmware that requires strictly increasing revisions.
+    prior_revision: str | None = None
+
+    def evidence_boundary(self) -> datetime | None:
+        """Return the server time after which evidence postdates any delivery."""
+
+        if self.delivered_at is not None:
+            return self.delivered_at
+        if self.journaled_at is not None:
+            return unsent_delivery_horizon(self.journaled_at)
+        return None
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.astimezone(UTC).isoformat() if value is not None else None
 
 
 def serialize_uncertainty(uncertain: UncertainCommand) -> dict[str, Any]:
@@ -47,10 +73,8 @@ def serialize_uncertainty(uncertain: UncertainCommand) -> dict[str, Any]:
     return {
         "kind": uncertain.kind,
         "desired": copy.deepcopy(uncertain.desired),
-        "delivered_at": (
-            uncertain.delivered_at.astimezone(UTC).isoformat()
-            if uncertain.delivered_at is not None
-            else None
-        ),
+        "delivered_at": _iso(uncertain.delivered_at),
         "revision": uncertain.revision,
+        "journaled_at": _iso(uncertain.journaled_at),
+        "prior_revision": uncertain.prior_revision,
     }

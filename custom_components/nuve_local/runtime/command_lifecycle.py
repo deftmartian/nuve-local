@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -24,7 +25,13 @@ from ..protocol import next_revision
 from ..trace import elapsed_ms
 from .bootstrap import RuntimeBootstrap
 from .records import PendingCommand
-from .rules import changed_fields, command_payload, latest_revision, values_match
+from .rules import (
+    changed_fields,
+    command_payload,
+    latest_revision,
+    monitor_sample_is_post_queue,
+    values_match,
+)
 
 
 class RuntimeCommands(RuntimeBootstrap):
@@ -63,6 +70,16 @@ class RuntimeCommands(RuntimeBootstrap):
             pending = self._queue_command_locked("auto", desired, payload)
         await self._wait_for_command(pending)
 
+    async def async_assert_control_ready(self, kind: Literal["settings", "auto"]) -> None:
+        """Raise the same control error a write would, for an HA no-op request.
+
+        Re-submitting the value Home Assistant already shows sends nothing, but
+        must not report success while a command is in flight, an outcome is
+        uncertain, control is disabled or a schedule owns the setpoint.
+        """
+
+        self._assert_ready(kind)
+
     def _queue_command_locked(
         self,
         kind: Literal["settings", "auto"],
@@ -98,19 +115,16 @@ class RuntimeCommands(RuntimeBootstrap):
                 asyncio.shield(future), timeout=self.command_timeout_seconds
             )
         except TimeoutError:
-            async with self._persistence.lock:
-                if future.done():
-                    result = future.result()
-                else:
-                    if self._pending_command is pending:
-                        self._pending_command = None
-                        self._notify_listeners()
-                    result = "outcome_uncertain" if pending.delivered else "timeout"
+            # The caller can be cancelled while the release waits for the lock
+            # (for example a poll holding it across a journal write). Shield the
+            # release so that cancellation cannot leak the single-flight slot.
+            result = await asyncio.shield(self._shielded_release(pending))
         except asyncio.CancelledError:
-            async with self._persistence.lock:
-                if self._pending_command is pending:
-                    self._pending_command = None
-                    self._notify_listeners()
+            # A second cancellation while waiting for the lock must not leak the
+            # single-flight slot; the shielded release always runs to completion.
+            release = self._shielded_release(pending)
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(release)
             raise
 
         if result == "confirmed":
@@ -124,6 +138,23 @@ class RuntimeCommands(RuntimeBootstrap):
         if result == "not_ready":
             raise ControlNotReadyError
         raise CommandOutcomeUncertainError
+
+    def _shielded_release(self, pending: PendingCommand) -> asyncio.Future[str]:
+        """Start a release task that outlives the waiter's own cancellation."""
+
+        return asyncio.ensure_future(self._async_release_pending(pending))
+
+    async def _async_release_pending(self, pending: PendingCommand) -> str:
+        """Withdraw a command whose waiter stopped, serialized with poll delivery."""
+
+        future = pending.future
+        async with self._persistence.lock:
+            if future.done() and not future.cancelled():
+                return future.result()
+            if self._pending_command is pending:
+                self._pending_command = None
+                self._notify_listeners()
+            return "outcome_uncertain" if pending.delivered else "timeout"
 
     def _assert_ready(self, kind: Literal["settings", "auto"]) -> None:
         if not self.control_enabled:
@@ -176,7 +207,10 @@ class RuntimeCommands(RuntimeBootstrap):
             and self._settings_upload_owns(self.uncertain_command.desired)
         ):
             desired = self.uncertain_command.desired
-            delivered_at = self.uncertain_command.delivered_at
+            # Upload receipt and the journal boundary share the server clock.
+            # Without a recorded delivery time, only uploads after the latest
+            # moment the journaled body could have reached the device count.
+            delivered_at = self.uncertain_command.evidence_boundary()
         if delivered_at is None or desired is None or received_at <= delivered_at:
             return None
         return "confirmed" if values_match(desired, incoming) else "state_changed"
@@ -207,6 +241,25 @@ class RuntimeCommands(RuntimeBootstrap):
             return frozenset()
         return frozenset(pending.desired)
 
+    @staticmethod
+    def _monitor_command_fields(
+        kind: Literal["settings", "auto"], state: NuveState
+    ) -> dict[str, Any]:
+        """Project the command-owned fields one monitor record carries."""
+
+        actual: dict[str, Any] = {}
+        if kind == "settings":
+            if state.target_temperature is not None:
+                actual["temp"] = state.target_temperature
+            if state.mode is not None:
+                actual["mode_id"] = int(state.mode)
+        else:
+            if state.auto_temperature_low is not None:
+                actual["auto_temp_low"] = state.auto_temperature_low
+            if state.auto_temperature_high is not None:
+                actual["auto_temp_high"] = state.auto_temperature_high
+        return actual
+
     def _confirm_from_monitor(self, state: NuveState) -> bool:
         pending = self._pending_command
         if (
@@ -214,28 +267,45 @@ class RuntimeCommands(RuntimeBootstrap):
             or not pending.delivered
             or pending.delivered_at is None
             or state.sample_time is None
-            or not self._monitor_evidence_is_post_delivery(
-                state,
-                pending,
-                delivered_at=pending.delivered_at,
-                sample_time=state.sample_time,
-            )
         ):
             return False
+        actual = self._monitor_command_fields(pending.kind, state)
+        if not values_match(pending.desired, actual):
+            if any(
+                key in actual and not values_match({key: value}, actual)
+                for key, value in pending.desired.items()
+            ):
+                # Newer telemetry contradicts an earlier same-second match.
+                pending.matching_monitor_received_at = None
+            return False
+        evidence = self._monitor_evidence_order(
+            state,
+            pending,
+            delivered_at=pending.delivered_at,
+            sample_time=state.sample_time,
+        )
+        if evidence == "unordered":
+            # Firmware emits protobuf Timestamp seconds without a useful
+            # subsecond component, so this may be the delivery-second record
+            # that precedes the coherent echo over HTTP. Keep it; the echo
+            # confirms the command when it arrives.
+            pending.matching_monitor_received_at = state.last_seen
+            return False
+        if evidence != "post_delivery":
+            return False
+        self._commit_monitor_confirmation(pending, state.sample_time)
+        return True
+
+    def _commit_monitor_confirmation(self, pending: PendingCommand, sample_time: datetime) -> None:
+        """Adopt a monitor-confirmed command into the baselines and resolve it."""
+
         if pending.kind == "settings":
-            actual: dict[str, Any] = {}
-            if state.target_temperature is not None:
-                actual["temp"] = state.target_temperature
-            if state.mode is not None:
-                actual["mode_id"] = int(state.mode)
-            if not values_match(pending.desired, actual):
-                return False
             confirmed_revision = next_revision(
                 latest_revision(
                     self.settings_revision_floor,
                     latest_revision(self.settings_revision, pending.revision),
                 ),
-                now=state.sample_time,
+                now=sample_time,
             )
             confirmed_settings = copy.deepcopy(require(self.settings_snapshot, "settings baseline"))
             confirmed_settings.update(copy.deepcopy(pending.desired))
@@ -245,19 +315,12 @@ class RuntimeCommands(RuntimeBootstrap):
             self.live_data_command_time = pending.revision
             self.state = replace(self.state, settings_revision=confirmed_revision)
         else:
-            actual = {}
-            if state.auto_temperature_low is not None:
-                actual["auto_temp_low"] = state.auto_temperature_low
-            if state.auto_temperature_high is not None:
-                actual["auto_temp_high"] = state.auto_temperature_high
-            if not values_match(pending.desired, actual):
-                return False
             confirmed_revision = next_revision(
                 latest_revision(
                     self.auto_revision_floor,
                     latest_revision(self.auto_mode_revision, pending.revision),
                 ),
-                now=state.sample_time,
+                now=sample_time,
             )
             confirmed_auto = copy.deepcopy(require(self.auto_mode_snapshot, "Auto baseline"))
             confirmed_auto.update(copy.deepcopy(pending.desired))
@@ -266,50 +329,83 @@ class RuntimeCommands(RuntimeBootstrap):
             self.auto_revision_floor = confirmed_revision
         self.uncertain_command = None
         self._complete_pending("confirmed")
-        return True
 
     @staticmethod
-    def _monitor_evidence_is_post_delivery(
+    def _monitor_evidence_order(
         state: NuveState,
         pending: PendingCommand,
         *,
         delivered_at: datetime,
         sample_time: datetime,
-    ) -> bool:
-        """Order monitor evidence across device-second and server-subsecond clocks."""
+    ) -> Literal["post_delivery", "unordered", "pre_delivery"]:
+        """Order matching monitor evidence across device-second and server clocks.
 
-        if sample_time > delivered_at:
-            return True
+        ``post_delivery``: the record provably follows delivery. ``unordered``:
+        it comes from the delivery second onward and reached the server after
+        delivery, but nothing yet attributes it to the applied body; a coherent
+        post-delivery echo supplies that proof, in either arrival order.
+        ``pre_delivery``: it cannot be attributed to this command.
+        """
 
-        echo_received_at = pending.coherent_echo_received_at
-        if (
-            echo_received_at is None
-            or state.last_seen is None
-            or echo_received_at <= delivered_at
-            or state.last_seen <= echo_received_at
-        ):
-            return False
+        # Same future-skew margin as the queue boundary: a device clock running
+        # ahead must not make a pre-delivery sample look post-delivery.
+        if monitor_sample_is_post_queue(sample_time, delivered_at):
+            return "post_delivery"
 
-        # Firmware emits protobuf Timestamp seconds without a useful
-        # subsecond component. A matching monitor record from the delivery
-        # second can therefore sort before the server's microsecond boundary.
-        # Accept it only after a coherent post-delivery full Settings echo and
-        # a later monitor HTTP receipt establish the missing causal order.
+        # Firmware emits protobuf Timestamp seconds without a useful subsecond
+        # component, so a matching record from the delivery second can sort
+        # before the server's microsecond boundary.
         delivery_second = delivered_at.replace(microsecond=0)
-        return sample_time >= delivery_second
+        if (
+            state.last_seen is None
+            or state.last_seen <= delivered_at
+            or sample_time < delivery_second
+        ):
+            return "pre_delivery"
+        echo_received_at = pending.coherent_echo_received_at
+        if echo_received_at is not None and echo_received_at > delivered_at:
+            # Echo first, then monitor: the coherent post-delivery full upload
+            # proves the body was received with exactly the desired values.
+            return "post_delivery"
+        return "unordered"
+
+    def _echo_confirms_matching_monitor(
+        self,
+        kind: Literal["settings", "auto"],
+        *,
+        canonical_echo: bool,
+        permitted_changes: frozenset[str],
+    ) -> bool:
+        """Return whether a coherent echo completes a remembered monitor match.
+
+        This is the monitor-then-echo order of ``_monitor_evidence_order``: a
+        matching delivery-second monitor record arrived first and the coherent
+        post-delivery echo (``permitted_changes`` already proves it postdates
+        delivery and carries exactly the desired values) arrives second.
+        """
+
+        pending = self._pending_command
+        return bool(
+            pending is not None
+            and pending.kind == kind
+            and canonical_echo
+            and permitted_changes
+            and pending.matching_monitor_received_at is not None
+        )
 
     def _resolve_uncertainty_from_monitor(self, state: NuveState) -> bool:
         """Clear uncertainty only from a complete field-owning monitor snapshot."""
 
         uncertain = self.uncertain_command
         pending = self._pending_command
+        boundary = uncertain.evidence_boundary() if uncertain is not None else None
         if (
             uncertain is None
-            or uncertain.delivered_at is None
+            or boundary is None
             or (pending is not None and pending.delivered and pending.kind == uncertain.kind)
             or not state.monitor_is_sync
             or state.sample_time is None
-            or state.sample_time <= uncertain.delivered_at
+            or not monitor_sample_is_post_queue(state.sample_time, boundary)
         ):
             return False
         # A full monitor owns the active temperature/mode and Auto bounds, but

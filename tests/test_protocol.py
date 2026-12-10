@@ -14,12 +14,15 @@ from custom_components.nuve_local.protocol import (
     parse_auto_mode_upload,
     parse_current_sensors_upload,
     parse_current_stages_upload,
+    parse_device_settings_upload,
     parse_settings_upload,
     render_auto_mode_bootstrap_response,
     render_auto_mode_response,
     render_current_sensors_ack,
+    render_device_settings_ack,
     render_monitor_reset_response,
     render_monitor_wake_response,
+    render_revision_ack,
     render_settings_ack,
     render_settings_bootstrap_response,
     render_settings_response,
@@ -318,3 +321,58 @@ def test_night_mode_time_accepts_firmware_minutes(value: str) -> None:
 def test_night_mode_time_rejects_non_ascii_and_malformed_values(value: str) -> None:
     with pytest.raises(NuveProtocolError):
         normalize_night_mode_time(value, name="t")
+
+
+def _preferences() -> dict[str, object]:
+    return dict(settings_upload()["settings"])  # type: ignore[arg-type]
+
+
+def _backlight() -> dict[str, object]:
+    return dict(settings_upload()["backlight"])  # type: ignore[arg-type]
+
+
+def test_device_settings_upload_accepts_flat_wrapped_serial_and_backlight_forms() -> None:
+    flat = parse_device_settings_upload(_preferences(), serial=SERIAL)
+    assert flat == _preferences()
+
+    with_serial_and_backlight = parse_device_settings_upload(
+        {"sn": SERIAL, **_preferences(), "backlight": _backlight()}, serial=SERIAL
+    )
+    assert with_serial_and_backlight == {
+        **_preferences(),
+        "backlight": _backlight(),
+        "sn": SERIAL,
+    }
+
+    wrapped = parse_device_settings_upload(
+        {"sn": SERIAL, "settings": _preferences(), "backlight": _backlight()}, serial=SERIAL
+    )
+    assert wrapped == with_serial_and_backlight
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"sn": "00-000-000001", **_preferences()},
+        {**_preferences(), "backlight": {**_backlight(), "hue": 2}},
+        {**_preferences(), "backlight": {"on": True}},
+        {**_preferences(), "backlight": []},
+        {"settings": _preferences(), "brightness": 50},
+        {"settings": {**_preferences(), "brightness": 101}},
+        {k: v for k, v in _preferences().items() if k != "speaker"},
+    ],
+)
+def test_device_settings_upload_rejects_mismatched_or_incomplete_bodies(
+    body: dict[str, object],
+) -> None:
+    with pytest.raises(NuveProtocolError):
+        parse_device_settings_upload(body, serial=SERIAL)
+
+
+def test_device_settings_ack_carries_revision_for_either_firmware_reader() -> None:
+    revision = "2026-08-09 06:00:00"
+    assert render_device_settings_ack(revision) == {
+        "last_update": revision,
+        "setting": {"last_update": revision},
+    }
+    assert render_revision_ack(revision) == {"last_update": revision}

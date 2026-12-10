@@ -7,11 +7,11 @@ import logging
 import math
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, UnitOfTemperature
-from homeassistant.core import callback
+from homeassistant.core import State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import (
     async_track_state_change_event,
@@ -68,6 +68,24 @@ def validated_humidity(value: Any) -> float | None:
 UNUSABLE_STATES = frozenset({"unknown", "unavailable"})
 
 
+def _weather_conditions(
+    weather_state: State | None, *, now: datetime
+) -> tuple[dict[str, str] | None, dict[str, str] | None, float | None]:
+    """Return the weather entity's own conditions, and the conditions and humidity it lends.
+
+    The override sensor borrows humidity and conditions only from a weather
+    entity that is itself usable and current; a stale or unavailable one would
+    attach old weather to a fresh temperature.
+    """
+
+    if weather_state is None or weather_state.state in UNUSABLE_STATES:
+        return None, None, None
+    own = condition_weather(weather_state.state)
+    if not observation_is_fresh(weather_state.last_reported, now=now):
+        return own, None, None
+    return own, own, validated_humidity(weather_state.attributes.get("humidity"))
+
+
 def register_outdoor_updates(
     hass: HomeAssistant,
     runtime: NuveRuntime,
@@ -89,17 +107,9 @@ def register_outdoor_updates(
     last_published_fresh: bool | None = None
 
     def select_projection() -> tuple[Any, ...] | None:
+        now = dt_util.utcnow()
         weather_state = hass.states.get(weather_entity_id) if weather_entity_id else None
-        weather_humidity = (
-            validated_humidity(weather_state.attributes.get("humidity"))
-            if weather_state is not None
-            else None
-        )
-        weather_item = (
-            condition_weather(weather_state.state)
-            if weather_state is not None and weather_state.state not in UNUSABLE_STATES
-            else None
-        )
+        weather_item, lent_item, lent_humidity = _weather_conditions(weather_state, now=now)
         weather_location = (
             display_location_name(weather_state.name) if weather_state is not None else None
         )
@@ -125,7 +135,6 @@ def register_outdoor_updates(
                     "weather_entity",
                 )
             )
-        now = dt_util.utcnow()
         usable: list[tuple[Any, ...]] = []
         for state, value, unit, source in sources:
             if state.state in UNUSABLE_STATES:
@@ -134,14 +143,15 @@ def register_outdoor_updates(
                 value_c = validated_outdoor_temperature_c(value, unit)
             except HomeAssistantError, TypeError, ValueError:
                 continue
+            override = source == "override_sensor"
             humidity = validated_humidity(state.attributes.get("humidity"))
-            if humidity is None and source == "override_sensor":
-                humidity = weather_humidity
+            if humidity is None and override:
+                humidity = lent_humidity
             projection = (
                 value_c,
                 weather_location or state.name,
                 humidity,
-                weather_item,
+                lent_item if override else weather_item,
                 state.last_reported,
                 source,
             )
@@ -295,7 +305,13 @@ class ForecastRefresh:
                     time_zone=self._hass.config.time_zone,
                     city_name=display_location_name(source.name) or source.name,
                     country=getattr(self._hass.config, "country", None),
-                    current_temperature_c=self._runtime.outdoor_temperature_c,
+                    # Only a fresh observation may stand in for today's missing
+                    # forecast bound; a stale one would invent today's weather.
+                    current_temperature_c=(
+                        self._runtime.outdoor_temperature_c
+                        if self._runtime.outdoor_is_fresh
+                        else None
+                    ),
                     current_condition=source.state,
                     current_humidity=validated_humidity(source.attributes.get("humidity")),
                 )

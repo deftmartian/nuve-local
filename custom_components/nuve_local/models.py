@@ -66,3 +66,6 @@ class NuveState:
     settings_revision: str | None = None
     monitor_is_sync: bool = False
     records_received: int = 0
+    # Fields a sparse monitor record explicitly reported as unavailable (for
+    # example air pressure 0.0), as opposed to omitting them as unchanged.
+    cleared_fields: frozenset[str] = frozenset()
