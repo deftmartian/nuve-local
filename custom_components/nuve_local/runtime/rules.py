@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..const import (
+    DEVICE_HTTP_TIMEOUT_SECONDS,
     MAX_DEVICE_TEMPERATURE,
     MIN_DEVICE_TEMPERATURE,
     MONITOR_FUTURE_SKEW_SECONDS,
@@ -31,21 +33,67 @@ SYSTEM_TYPE_NAMES = {
 }
 
 
-def values_match(desired: dict[str, Any], actual: dict[str, Any]) -> bool:
-    """Return whether every desired value is present, numerically within 0.02."""
+_MINUTE_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::00)?")
+_MISSING = object()
 
-    for key, value in desired.items():
-        candidate = actual.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            if (
-                not isinstance(candidate, (int, float))
-                or isinstance(candidate, bool)
-                or not math.isclose(float(candidate), float(value), abs_tol=0.02)
-            ):
-                return False
-        elif candidate != value:
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _value_matches(desired: Any, actual: Any, *, exact_keys: bool) -> bool:
+    """Compare one JSON value with float tolerance and minute-time identity."""
+
+    if _is_number(desired):
+        # Firmware monitor telemetry is protobuf float32 while uploads and HA
+        # commands are float64; Fahrenheit conversions differ in the 7th digit.
+        return _is_number(actual) and math.isclose(float(actual), float(desired), abs_tol=0.02)
+    if isinstance(desired, dict):
+        if not isinstance(actual, dict):
             return False
-    return True
+        if exact_keys and set(desired) != set(actual):
+            return False
+        return all(
+            _value_matches(value, actual.get(key, _MISSING), exact_keys=exact_keys)
+            for key, value in desired.items()
+        )
+    if isinstance(desired, list):
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(desired)
+            and all(
+                _value_matches(item, other, exact_keys=True)
+                for item, other in zip(desired, actual, strict=True)
+            )
+        )
+    if (
+        isinstance(desired, str)
+        and isinstance(actual, str)
+        and _MINUTE_TIME.fullmatch(desired)
+        and _MINUTE_TIME.fullmatch(actual)
+    ):
+        # Night-mode times are minute values; uploads use HH:MM:00.
+        return desired[:5] == actual[:5]
+    return type(desired) is type(actual) and desired == actual
+
+
+def values_match(desired: dict[str, Any], actual: dict[str, Any]) -> bool:
+    """Return whether every desired value is present, numerically within 0.02.
+
+    Nested objects (``backlight``, ``settings``) are compared recursively with
+    the same tolerance; their desired keys must all be present in ``actual``.
+    """
+
+    return all(
+        _value_matches(value, actual.get(key, _MISSING), exact_keys=False)
+        for key, value in desired.items()
+    )
+
+
+def values_equivalent(first: Any, second: Any) -> bool:
+    """Return whether two JSON trees have identical keys and tolerant-equal values."""
+
+    return _value_matches(first, second, exact_keys=True)
 
 
 def changed_fields(desired: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
@@ -127,20 +175,52 @@ def monitor_gap_expired(previous_upload: datetime | None, received_at: datetime)
 def current_monitor_sample_time(
     sample_time: datetime | None, received_at: datetime, previous_sample_time: datetime | None
 ) -> datetime | None:
-    """Return the sample time, or None for missing, buffered, future, or stale samples."""
+    """Return the sample time, or None for missing, buffered, future, or stale samples.
+
+    Firmware Timestamps carry whole seconds only, so a confirmation or full-sync
+    record emitted in the same second as its predecessor is accepted in arrival
+    order; only a strictly older device second is treated as buffered.
+    """
 
     if (
         sample_time is None
         or sample_time.tzinfo is None
         or sample_time > received_at + timedelta(seconds=MONITOR_FUTURE_SKEW_SECONDS)
         or sample_time < received_at - timedelta(seconds=MONITOR_MAX_AGE_SECONDS)
-        or (previous_sample_time is not None and sample_time <= previous_sample_time)
+        or (previous_sample_time is not None and sample_time < previous_sample_time)
     ):
         return None
     return sample_time
 
 
 def monitor_sample_is_post_queue(sample_time: datetime, queued_at: datetime) -> bool:
-    """Return whether device evidence is clearly newer than a queued command."""
+    """Return whether device evidence is clearly newer than a server-clock boundary.
+
+    The device clock may run up to ``MONITOR_FUTURE_SKEW_SECONDS`` ahead of the
+    server, so device-second evidence must clear the boundary by that margin.
+    This applies equally to queue, delivery and write-ahead journal boundaries.
+    """
 
     return sample_time > queued_at + timedelta(seconds=MONITOR_FUTURE_SKEW_SECONDS)
+
+
+def monitor_observed_at(sample_time: datetime, received_at: datetime) -> datetime:
+    """Project a device-clock sample onto the server clock conservatively.
+
+    ``received_at`` is a hard server-clock upper bound for when the sample was
+    taken; a device clock running ahead is clamped to it. Comparisons against
+    upload receipt times therefore stay in one clock domain.
+    """
+
+    return min(sample_time, received_at)
+
+
+def unsent_delivery_horizon(journaled_at: datetime) -> datetime:
+    """Return the latest server time a write-ahead-journaled body could take effect.
+
+    A body is only written after its journal is durable, inside a request the
+    thermostat abandons after its own HTTP timeout. Evidence strictly newer than
+    this horizon therefore postdates any delivery that may have happened.
+    """
+
+    return journaled_at + timedelta(seconds=DEVICE_HTTP_TIMEOUT_SECONDS)

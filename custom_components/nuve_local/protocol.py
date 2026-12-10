@@ -222,6 +222,17 @@ def _validate_device_settings(settings: dict[str, Any]) -> None:
         _boolean(settings[key], name=f"settings.{key}")
 
 
+def _validate_backlight(value: Any) -> None:
+    backlight = _dict(value, name="backlight")
+    if not {"on", "hue", "value", "shadeIndex"}.issubset(backlight):
+        raise NuveProtocolError("backlight is incomplete")
+    if not isinstance(backlight["on"], bool):
+        raise NuveProtocolError("backlight.on must be boolean")
+    _number(backlight["hue"], name="backlight.hue", low=0, high=1)
+    _number(backlight["value"], name="backlight.value", low=0, high=1)
+    _integer(backlight["shadeIndex"], name="backlight.shadeIndex", low=0, high=5)
+
+
 def normalize_night_mode_time(value: Any, *, name: str) -> str:
     """Validate the firmware's minute value and return its HH:MM identity."""
 
@@ -400,14 +411,7 @@ def parse_settings_upload(value: Any, *, serial: str) -> dict[str, Any]:
     for key in ("backlight", "settings", "system", "vacation", "firmware"):
         _dict(body[key], name=key)
     _validate_device_settings(body["settings"])
-    backlight = body["backlight"]
-    if not {"on", "hue", "value", "shadeIndex"}.issubset(backlight):
-        raise NuveProtocolError("backlight is incomplete")
-    if not isinstance(backlight["on"], bool):
-        raise NuveProtocolError("backlight.on must be boolean")
-    _number(backlight["hue"], name="backlight.hue", low=0, high=1)
-    _number(backlight["value"], name="backlight.value", low=0, high=1)
-    _integer(backlight["shadeIndex"], name="backlight.shadeIndex", low=0, high=5)
+    _validate_backlight(body["backlight"])
 
     system = body["system"]
     _validate_system_settings(system, serial=serial)
@@ -480,12 +484,34 @@ def parse_auto_mode_baseline(value: Any) -> dict[str, float]:
     return {"auto_temp_low": low, "auto_temp_high": high}
 
 
-def parse_device_settings_upload(value: Any) -> dict[str, Any]:
-    """Validate the complete device-preferences partial upload."""
+def parse_device_settings_upload(value: Any, *, serial: str) -> dict[str, Any]:
+    """Validate the complete device-preferences partial upload.
 
-    body = _object(value, name="device-settings upload")
+    Firmware ``pushDeviceSettingsToServer`` sends the full-upload ``settings``
+    subsection plus serial and the sibling ``backlight`` projection. The route
+    literal carries no ``?sn=`` template, so a body ``sn`` is accepted (and must
+    match); ``backlight`` is validated as its own complete object. Both flat
+    preferences and a ``settings``-wrapped object are accepted, never mixed.
+    Returns the flat preferences with optional ``sn`` and ``backlight`` keys.
+    """
+
+    body = copy.deepcopy(_object(value, name="device-settings upload"))
+    body_serial = body.pop("sn", None)
+    if body_serial is not None and body_serial != serial:
+        raise NuveProtocolError("device-settings serial does not match")
+    backlight = body.pop("backlight", None)
+    nested = body.get("settings")
+    if isinstance(nested, dict):
+        if set(body) != {"settings"}:
+            raise NuveProtocolError("device-settings upload mixes flat and nested preferences")
+        body = nested
     _validate_device_settings(body)
-    return copy.deepcopy(body)
+    if backlight is not None:
+        _validate_backlight(backlight)
+        body["backlight"] = backlight
+    if body_serial is not None:
+        body["sn"] = body_serial
+    return body
 
 
 def parse_system_settings_upload(value: Any, *, serial: str) -> dict[str, Any]:
@@ -531,12 +557,22 @@ def parse_current_stages_upload(value: Any) -> dict[str, Any]:
     return copy.deepcopy(body)
 
 
-def parse_revision(value: str) -> datetime:
-    """Parse the firmware's UTC second-resolution revision."""
+_REVISION_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 
+
+def parse_revision(value: str) -> datetime:
+    """Parse the firmware's UTC second-resolution revision.
+
+    Revisions are ordered as strings (``latest_revision`` uses ``max``), which
+    is only chronological for the exact zero-padded 19-character Qt form
+    ``yyyy-MM-dd HH:mm:ss``. ``strptime`` alone would also accept ``2026-1-5``.
+    """
+
+    if not isinstance(value, str) or _REVISION_PATTERN.fullmatch(value) is None:
+        raise NuveProtocolError("last_update is invalid")
     try:
         return datetime.strptime(value, REVISION_FORMAT).replace(tzinfo=UTC)
-    except (TypeError, ValueError) as err:
+    except ValueError as err:
         raise NuveProtocolError("last_update is invalid") from err
 
 
@@ -725,6 +761,18 @@ def render_revision_ack(revision: str) -> dict[str, Any]:
     """Acknowledge an auto-mode or partial settings upload."""
 
     return {"last_update": revision}
+
+
+def render_device_settings_ack(revision: str) -> dict[str, Any]:
+    """Acknowledge ``/api/device/settings`` for either documented reader.
+
+    The research catalog records this route's acknowledgement as
+    ``data.setting.last_update`` (the full-upload form), while the general
+    partial-upload rule places ``last_update`` directly in ``data``. Carrying the
+    same revision in both positions satisfies either native reader.
+    """
+
+    return {"last_update": revision, "setting": {"last_update": revision}}
 
 
 def render_current_sensors_ack(snapshot: dict[str, Any]) -> dict[str, Any]:

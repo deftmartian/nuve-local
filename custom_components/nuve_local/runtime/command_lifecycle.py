@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -24,7 +25,13 @@ from ..protocol import next_revision
 from ..trace import elapsed_ms
 from .bootstrap import RuntimeBootstrap
 from .records import PendingCommand
-from .rules import changed_fields, command_payload, latest_revision, values_match
+from .rules import (
+    changed_fields,
+    command_payload,
+    latest_revision,
+    monitor_sample_is_post_queue,
+    values_match,
+)
 
 
 class RuntimeCommands(RuntimeBootstrap):
@@ -98,19 +105,13 @@ class RuntimeCommands(RuntimeBootstrap):
                 asyncio.shield(future), timeout=self.command_timeout_seconds
             )
         except TimeoutError:
-            async with self._persistence.lock:
-                if future.done():
-                    result = future.result()
-                else:
-                    if self._pending_command is pending:
-                        self._pending_command = None
-                        self._notify_listeners()
-                    result = "outcome_uncertain" if pending.delivered else "timeout"
+            result = await self._async_release_pending(pending)
         except asyncio.CancelledError:
-            async with self._persistence.lock:
-                if self._pending_command is pending:
-                    self._pending_command = None
-                    self._notify_listeners()
+            # A second cancellation while waiting for the lock must not leak the
+            # single-flight slot; the shielded release always runs to completion.
+            release = asyncio.ensure_future(self._async_release_pending(pending))
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(release)
             raise
 
         if result == "confirmed":
@@ -124,6 +125,18 @@ class RuntimeCommands(RuntimeBootstrap):
         if result == "not_ready":
             raise ControlNotReadyError
         raise CommandOutcomeUncertainError
+
+    async def _async_release_pending(self, pending: PendingCommand) -> str:
+        """Withdraw a command whose waiter stopped, serialized with poll delivery."""
+
+        future = pending.future
+        async with self._persistence.lock:
+            if future.done() and not future.cancelled():
+                return future.result()
+            if self._pending_command is pending:
+                self._pending_command = None
+                self._notify_listeners()
+            return "outcome_uncertain" if pending.delivered else "timeout"
 
     def _assert_ready(self, kind: Literal["settings", "auto"]) -> None:
         if not self.control_enabled:
@@ -176,7 +189,10 @@ class RuntimeCommands(RuntimeBootstrap):
             and self._settings_upload_owns(self.uncertain_command.desired)
         ):
             desired = self.uncertain_command.desired
-            delivered_at = self.uncertain_command.delivered_at
+            # Upload receipt and the journal boundary share the server clock.
+            # Without a recorded delivery time, only uploads after the latest
+            # moment the journaled body could have reached the device count.
+            delivered_at = self.uncertain_command.evidence_boundary()
         if delivered_at is None or desired is None or received_at <= delivered_at:
             return None
         return "confirmed" if values_match(desired, incoming) else "state_changed"
@@ -278,7 +294,9 @@ class RuntimeCommands(RuntimeBootstrap):
     ) -> bool:
         """Order monitor evidence across device-second and server-subsecond clocks."""
 
-        if sample_time > delivered_at:
+        # Same future-skew margin as the queue boundary: a device clock running
+        # ahead must not make a pre-delivery sample look post-delivery.
+        if monitor_sample_is_post_queue(sample_time, delivered_at):
             return True
 
         echo_received_at = pending.coherent_echo_received_at
@@ -303,13 +321,14 @@ class RuntimeCommands(RuntimeBootstrap):
 
         uncertain = self.uncertain_command
         pending = self._pending_command
+        boundary = uncertain.evidence_boundary() if uncertain is not None else None
         if (
             uncertain is None
-            or uncertain.delivered_at is None
+            or boundary is None
             or (pending is not None and pending.delivered and pending.kind == uncertain.kind)
             or not state.monitor_is_sync
             or state.sample_time is None
-            or state.sample_time <= uncertain.delivered_at
+            or not monitor_sample_is_post_queue(state.sample_time, boundary)
         ):
             return False
         # A full monitor owns the active temperature/mode and Auto bounds, but

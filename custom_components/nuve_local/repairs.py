@@ -105,6 +105,7 @@ def repair_conditions(runtime: NuveRuntime) -> frozenset[str]:
             "current_temperature_missing",
             "target_temperature_missing",
             "settings_newer_than_monitor",
+            "auto_newer_than_monitor",
         }
     ):
         issues.add(MONITOR_ISSUE)

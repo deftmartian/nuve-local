@@ -37,7 +37,6 @@ class NuveRuntime(RuntimePolling):
         self._liveness_timer.start(LIVENESS_TIMEOUT_SECONDS, self._async_mark_unavailable)
 
     def _async_mark_unavailable(self) -> None:
-        self._liveness_timer.forget()
         if not self.state.available:
             return
         self.authoritative_control_monitor_seen = False

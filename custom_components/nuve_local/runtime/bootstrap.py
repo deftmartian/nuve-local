@@ -48,16 +48,30 @@ class RuntimeBootstrap(RuntimeTransactions):
         """Return whether every explicit compatibility-bridge precondition is met."""
 
         return (
-            not self._stopped
-            and self.paired
-            and self.persistence_healthy
-            and self._persistence.listener is not None
+            self.can_serve_bootstrap
             and self.state.available
             and self.monitor_is_fresh
             and not self.has_settings_baseline
             and not self.control_enabled
             and self.bootstrap_armed_until is None
             and self._pending_command is None
+        )
+
+    @property
+    def can_serve_bootstrap(self) -> bool:
+        """Return whether the off-schema trap is still firmware-safe to serve.
+
+        A durable journal can outlive the configuration that armed it (for
+        example a restart after an options change), so the static safety
+        preconditions are re-checked every time the trap would be served.
+        """
+
+        return (
+            not self._stopped
+            and self.paired
+            and self.persistence_healthy
+            and not self.persistence_fault_latched
+            and self._persistence.listener is not None
             and self.bootstrap_metadata_confirmed
             and self.bootstrap_no_update_confirmed
             and valid_technician_url(self.bootstrap_technician_url)
@@ -145,22 +159,47 @@ class RuntimeBootstrap(RuntimeTransactions):
             ),
         )
 
+    def _schedule_restored_bootstrap_expiry(self) -> None:
+        """Arm expiry for a restored journal once its persistence path exists.
+
+        Restore runs before the listener registers; an already-expired journal
+        must not try (and fail) to persist its own removal in that window.
+        """
+
+        if (
+            self.bootstrap_armed_until is not None
+            and self._persistence.listener is not None
+            and not self.has_settings_baseline
+            and not self._bootstrap_timer.scheduled
+            and not self._stopped
+        ):
+            self._schedule_bootstrap_expiry(self.bootstrap_armed_until)
+
     async def _async_expire_bootstrap(self) -> None:
-        async with self._persistence.lock:
-            self._bootstrap_timer.forget()
-            if self._stopped or self.has_settings_baseline or self.bootstrap_armed_until is None:
-                return
-            if datetime.now(UTC) < self.bootstrap_armed_until:
-                self._schedule_bootstrap_expiry(self.bootstrap_armed_until)
-                return
-            candidate = self.persistent_baselines()
-            candidate.pop("bootstrap", None)
+        try:
+            async with self._persistence.lock:
+                if (
+                    self._stopped
+                    or self.has_settings_baseline
+                    or self.bootstrap_armed_until is None
+                    or self.persistence_fault_latched
+                ):
+                    return
+                if datetime.now(UTC) < self.bootstrap_armed_until:
+                    self._schedule_bootstrap_expiry(self.bootstrap_armed_until)
+                    return
+                candidate = self.persistent_baselines()
+                candidate.pop("bootstrap", None)
 
-            def commit() -> None:
-                self._clear_bootstrap(cancel_timer=False)
-                self._notify_listeners()
+                def commit() -> None:
+                    self._clear_bootstrap()
+                    self._notify_listeners()
 
-            await self.async_persist_and_commit(candidate, commit)
+                await self.async_persist_and_commit(candidate, commit)
+        except PersistenceUnavailableError:
+            # The latch already announced the fault; an expired journal is
+            # harmless because serving it is gated on its own expiry time.
+            _LOGGER.warning("Nuve bootstrap journal expiry could not be persisted")
 
     async def _async_clear_expired_bootstrap_locked(self, now: datetime) -> None:
         """Remove an expired durable journal while the transaction lock is held."""
@@ -180,11 +219,8 @@ class RuntimeBootstrap(RuntimeTransactions):
 
         await self.async_persist_and_commit(candidate, commit)
 
-    def _clear_bootstrap(self, *, cancel_timer: bool = True) -> None:
-        if cancel_timer:
-            self._bootstrap_timer.cancel()
-        else:
-            self._bootstrap_timer.forget()
+    def _clear_bootstrap(self) -> None:
+        self._bootstrap_timer.cancel()
         self.bootstrap_armed_until = None
         self.bootstrap_armed_at = None
         self.bootstrap_revision = None
@@ -196,7 +232,11 @@ class RuntimeBootstrap(RuntimeTransactions):
     ) -> dict[str, Any]:
         """Durably serve the one-shot non-applying Settings trap, or an empty body."""
 
-        if self.bootstrap_settings_served or not self._bootstrap_active(requested_at):
+        if (
+            self.bootstrap_settings_served
+            or not self._bootstrap_active(requested_at)
+            or not self.can_serve_bootstrap
+        ):
             return {}
         bootstrap_revision = require(self.bootstrap_revision, "bootstrap revision")
         bootstrap_technician_url = require(
@@ -225,6 +265,7 @@ class RuntimeBootstrap(RuntimeTransactions):
             self.bootstrap_settings_served
             and not self.bootstrap_auto_served
             and self._bootstrap_active(requested_at)
+            and self.can_serve_bootstrap
         )
 
     async def _async_serve_auto_bootstrap_locked(self) -> dict[str, Any]:

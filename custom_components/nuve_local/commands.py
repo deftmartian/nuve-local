@@ -121,26 +121,42 @@ def valid_fan(value: Any) -> bool:
     )
 
 
+def _known_fields_valid(value: dict[str, Any], checks: dict[str, Callable[[Any], bool]]) -> bool:
+    """Validate every recognized field; unrecognized device fields pass through."""
+
+    return all(checks[key](item) for key, item in value.items() if key in checks)
+
+
 def valid_backlight(value: Any, *, complete: bool) -> bool:
-    """Return whether a backlight object is valid, whole when ``complete``."""
+    """Return whether a backlight object is valid, whole when ``complete``.
+
+    A complete object comes from the device's own upload, which the protocol
+    layer accepts with additional firmware keys. Those keys must survive the
+    command journal unchanged, so a complete object is a validated superset.
+    HA-originated partial changes remain restricted to the known keys.
+    """
 
     if not isinstance(value, dict) or not value:
         return False
     keys = set(value)
-    if not (keys == BACKLIGHT_KEYS if complete else keys <= BACKLIGHT_KEYS):
+    if not (keys >= BACKLIGHT_KEYS if complete else keys <= BACKLIGHT_KEYS):
         return False
-    return all(_BACKLIGHT_FIELD_CHECKS[key](item) for key, item in value.items())
+    return _known_fields_valid(value, _BACKLIGHT_FIELD_CHECKS)
 
 
 def valid_device_settings(value: Any, *, complete: bool) -> bool:
-    """Return whether a settings subsection is valid, whole when ``complete``."""
+    """Return whether a settings subsection is valid, whole when ``complete``.
+
+    As with ``valid_backlight``, a complete subsection may carry additional
+    device keys exactly as accepted by ``protocol._validate_device_settings``.
+    """
 
     if not isinstance(value, dict) or not value:
         return False
     keys = set(value)
-    if not (keys == DEVICE_SETTINGS_KEYS if complete else keys <= DISPLAY_SETTINGS_KEYS):
+    if not (keys >= DEVICE_SETTINGS_KEYS if complete else keys <= DISPLAY_SETTINGS_KEYS):
         return False
-    if not all(_SETTINGS_FIELD_CHECKS[key](item) for key, item in value.items()):
+    if not _known_fields_valid(value, _SETTINGS_FIELD_CHECKS):
         return False
     # A whole subsection must keep distinct night-mode times; partial changes are
     # checked after merging into the baseline.
@@ -182,9 +198,23 @@ def validated_settings_changes(changes: dict[str, Any]) -> dict[str, Any]:
         for key in ("hue", "value"):
             if key in backlight:
                 backlight[key] = float(backlight[key])
-    if "settings" in validated and not valid_device_settings(validated["settings"], complete=False):
-        raise ControlNotReadyError
+    if "settings" in validated:
+        if not valid_device_settings(validated["settings"], complete=False):
+            raise ControlNotReadyError
+        _normalize_night_mode_times(validated["settings"])
     return validated
+
+
+def _normalize_night_mode_times(settings: dict[str, Any]) -> None:
+    """Store minute times in the device's HH:MM:00 upload form.
+
+    One identity keeps the command, its journal and the confirming upload
+    exactly comparable.
+    """
+
+    for key in ("nightModeStart", "nightModeEnd"):
+        if key in settings:
+            settings[key] = normalize_night_mode_time(settings[key], name=key) + ":00"
 
 
 def expand_settings_changes(baseline: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:

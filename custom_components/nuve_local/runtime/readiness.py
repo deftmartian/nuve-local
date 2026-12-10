@@ -51,6 +51,11 @@ class RuntimeReadiness(RuntimeState):
             and last_monitor_upload < self.last_settings_upload
         ):
             return "settings_newer_than_monitor"
+        if (
+            self.last_auto_mode_upload is not None
+            and last_monitor_upload < self.last_auto_mode_upload
+        ):
+            return "auto_newer_than_monitor"
         if not self._live_state_matches_baselines():
             return "baseline_mismatch"
         return None

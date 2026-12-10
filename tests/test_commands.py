@@ -9,6 +9,7 @@ import pytest
 
 from custom_components.nuve_local.commands import (
     _SETTINGS_FIELD_CHECKS,
+    expand_settings_changes,
     valid_backlight,
     valid_device_settings,
     valid_fan,
@@ -17,7 +18,12 @@ from custom_components.nuve_local.commands import (
 )
 from custom_components.nuve_local.const import DISPLAY_SETTINGS_KEYS
 from custom_components.nuve_local.errors import ControlNotReadyError
-from custom_components.nuve_local.protocol import DEVICE_SETTINGS_KEYS, NuveProtocolError
+from custom_components.nuve_local.protocol import (
+    DEVICE_SETTINGS_KEYS,
+    NuveProtocolError,
+    parse_settings_upload,
+)
+from custom_components.nuve_local.runtime.rules import values_match
 from custom_components.nuve_local.storage import _validate_uncertain_desired
 from tests.helpers import settings_upload
 
@@ -145,3 +151,39 @@ def test_device_settings_partial_and_complete() -> None:
     for key, bad in (("speaker", 101), ("temperatureUnit", 2), ("currentTimezone", 5)):
         with pytest.raises(NuveProtocolError):
             _validate_uncertain_desired("settings", {"settings": {**complete, key: bad}})
+
+
+def test_complete_sections_accept_device_extra_keys_like_the_protocol() -> None:
+    """Extra firmware keys accepted at ingestion must not latch the journal."""
+
+    upload = settings_upload("00-000-000000")
+    upload["settings"]["futureFirmwareKey"] = {"nested": [1, 2]}
+    upload["backlight"]["futureFirmwareKey"] = 3
+    parsed = parse_settings_upload(upload, serial="00-000-000000")
+
+    for section in ("settings", "backlight"):
+        complete = parsed[section]
+        checker = valid_device_settings if section == "settings" else valid_backlight
+        assert checker(complete, complete=True)
+        _validate_uncertain_desired("settings", {section: copy.deepcopy(complete)})
+
+    # A complete section still requires every known key and validates them.
+    missing = {k: v for k, v in parsed["settings"].items() if k != "brightness"}
+    assert not valid_device_settings(missing, complete=True)
+    assert not valid_device_settings({**parsed["settings"], "brightness": 101}, complete=True)
+    # HA-originated partial changes stay restricted to the known display keys.
+    assert not valid_backlight({"futureFirmwareKey": 1}, complete=False)
+
+
+def test_night_mode_command_times_are_normalized_to_device_form() -> None:
+    validated = validated_settings_changes(
+        {"settings": {"nightModeStart": "21:30", "nightModeEnd": "06:15:00"}}
+    )
+    assert validated["settings"] == {"nightModeStart": "21:30:00", "nightModeEnd": "06:15:00"}
+
+    baseline = settings_upload("00-000-000000")
+    expanded = expand_settings_changes(baseline, validated)
+    # The device upload of the same minute compares equal to the command.
+    upload_echo = copy.deepcopy(expanded["settings"])
+    upload_echo["nightModeStart"] = "21:30"
+    assert values_match(expanded, {"settings": upload_echo})

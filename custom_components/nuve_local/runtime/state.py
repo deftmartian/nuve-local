@@ -49,6 +49,11 @@ class RuntimeState:
     last_settings_poll: datetime | None = None
     last_settings_upload: datetime | None = None
     last_auto_mode_upload: datetime | None = None
+    # Server receipt of the latest accepted upload in each family, including
+    # canonical echoes. Monitor evidence that may predate it never rewrites
+    # the uploaded baseline (last_*_upload track only authority-revoking ones).
+    settings_upload_observed_at: datetime | None = None
+    auto_mode_upload_observed_at: datetime | None = None
     live_data_command_time: str | None = None
     last_monitor_upload: datetime | None = None
     current_temperature_observed_at: datetime | None = None

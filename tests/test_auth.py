@@ -77,6 +77,94 @@ def test_proxy_source_requires_one_exact_forwarded_address() -> None:
     assert is_allowed_source(**common, forwarded_for=["not-an-ip"]) is False
 
 
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("devapi.nuvehvac.com.", True),
+        ("DEVAPI.NUVEHVAC.COM.:443", True),
+        ("devapi.nuvehvac.com..", False),
+        (".", False),
+        (".:443", False),
+    ],
+)
+def test_expected_host_accepts_one_trailing_root_dot(host: str, expected: bool) -> None:
+    assert is_expected_host(host) is expected
+
+
+def test_ipv4_mapped_ipv6_addresses_match_their_ipv4_form() -> None:
+    assert (
+        is_allowed_source(
+            peer_ip="::ffff:192.0.2.23",
+            thermostat_ip="192.0.2.23",
+            trusted_proxy_ip=None,
+            forwarded_for=[],
+        )
+        is True
+    )
+    assert (
+        is_allowed_source(
+            peer_ip="::ffff:192.0.2.10",
+            thermostat_ip="192.0.2.23",
+            trusted_proxy_ip="192.0.2.10",
+            forwarded_for=["::ffff:192.0.2.23"],
+        )
+        is True
+    )
+    assert (
+        is_allowed_source(
+            peer_ip="::ffff:192.0.2.24",
+            thermostat_ip="192.0.2.23",
+            trusted_proxy_ip=None,
+            forwarded_for=[],
+        )
+        is False
+    )
+
+
+def test_reverse_proxy_mode_rejects_direct_thermostat_connections() -> None:
+    assert (
+        is_allowed_source(
+            peer_ip="192.0.2.23",
+            thermostat_ip="192.0.2.23",
+            trusted_proxy_ip="192.0.2.10",
+            forwarded_for=[],
+        )
+        is False
+    )
+    assert (
+        is_allowed_source(
+            peer_ip="192.0.2.23",
+            thermostat_ip="192.0.2.23",
+            trusted_proxy_ip="192.0.2.10",
+            forwarded_for=["192.0.2.23"],
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("peer_ip", "thermostat_ip", "trusted_proxy_ip"),
+    [
+        (None, "192.0.2.23", None),
+        ("not-an-ip", "192.0.2.23", None),
+        ("192.0.2.23", "not-an-ip", None),
+        ("192.0.2.10", "192.0.2.23", "not-an-ip"),
+    ],
+)
+def test_invalid_or_missing_addresses_fail_closed(
+    peer_ip: str | None, thermostat_ip: str, trusted_proxy_ip: str | None
+) -> None:
+    assert (
+        is_allowed_source(
+            peer_ip=peer_ip,
+            thermostat_ip=thermostat_ip,
+            trusted_proxy_ip=trusted_proxy_ip,
+            forwarded_for=["192.0.2.23"],
+        )
+        is False
+    )
+
+
 def test_untrusted_peer_cannot_spoof_forwarded_address() -> None:
     assert (
         is_allowed_source(

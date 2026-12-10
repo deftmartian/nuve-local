@@ -291,7 +291,10 @@ def test_same_second_monitor_confirms_after_coherent_post_delivery_echo(
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0)
         delivered_at = datetime.now(UTC) - timedelta(seconds=1)
+        # This scenario runs on a synthetic clock one second behind the setup
+        # uploads; move both upload boundaries back with it.
         runtime.last_settings_upload = delivered_at - timedelta(seconds=1)
+        runtime.last_auto_mode_upload = delivered_at - timedelta(seconds=1)
         runtime.state = replace(
             runtime.state,
             sample_time=delivered_at.replace(microsecond=0) - timedelta(seconds=1),
@@ -643,9 +646,13 @@ def test_settings_command_does_not_send_body_if_schedule_activates_during_persis
         )
         assert sent == []
         assert "temp" not in response
-        with pytest.raises(CommandOutcomeUncertainError):
+        # No byte left the server, so the write-ahead journal is withdrawn and
+        # the caller learns the command was never sent.
+        with pytest.raises(ControlNotReadyError):
             await command
         assert runtime._pending_command is None
+        assert runtime.uncertain_command is None
+        assert "uncertain_command" not in runtime.persistent_baselines()
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -679,9 +686,10 @@ def test_auto_command_does_not_send_body_if_schedule_activates_during_persist() 
         assert sent == []
         assert response["auto_temp_low"] == 19.0
         assert response["auto_temp_high"] == 23.0
-        with pytest.raises(CommandOutcomeUncertainError):
+        with pytest.raises(ControlNotReadyError):
             await command
         assert runtime._pending_command is None
+        assert runtime.uncertain_command is None
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -908,11 +916,26 @@ def test_response_sender_disconnect_retains_write_ahead_uncertainty(
             )
         assert runtime.uncertain_command is not None
         assert runtime.uncertain_command.delivered_at is None
-        assert runtime.command_status == "delivered"
+        assert runtime.uncertain_command.journaled_at is not None
+        # The command is withdrawn at once rather than silently re-sent later.
+        assert runtime.command_status == "outcome_uncertain"
         with pytest.raises(CommandOutcomeUncertainError):
             await command
-        assert runtime.uncertain_command is not None
-        assert runtime.uncertain_command.delivered_at is None
+
+        sent: list[dict[str, Any]] = []
+
+        async def capture_sender(body: dict[str, Any]) -> None:
+            sent.append(body)
+
+        uncertain = runtime.uncertain_command
+        retry = await runtime.async_get_settings_response(
+            requested_at=datetime.now(UTC), response_sender=capture_sender
+        )
+        assert all(body.get("temp") != 22.0 for body in [retry, *sent])
+        # The echo cannot apply: it is not newer than the pre-command revision.
+        assert uncertain.prior_revision is not None
+        assert retry["setting"]["last_update"] <= uncertain.prior_revision
+        assert runtime.uncertain_command is uncertain
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -971,6 +994,9 @@ def test_settings_confirmation_preserves_newer_device_state_and_delivery_payload
         system["heat_min_on_time"] = 6.0
         await asyncio.sleep(0.002)
         accept_partial_settings(runtime, "system", system, received_at=datetime.now(UTC))
+        # A changed installer push is a device-local edit: full-monitor
+        # authority is revoked until a newer complete monitor snapshot.
+        assert runtime.authoritative_control_monitor_seen is False
         await asyncio.sleep(0.002)
         changed_at = datetime.now(UTC)
         await runtime.async_process_monitor_state(
@@ -978,8 +1004,15 @@ def test_settings_confirmation_preserves_newer_device_state_and_delivery_payload
                 available=True,
                 last_seen=changed_at,
                 sample_time=changed_at,
+                monitor_is_sync=True,
+                current_temperature=21.2,
                 target_temperature=21.5,
+                target_humidity=40.0,
+                auto_temperature_low=19.0,
+                auto_temperature_high=23.0,
+                system_type=NuveSystemType.HEAT_PUMP,
                 mode=NuveMode.COOL,
+                schedule_type=9,
                 records_received=1,
             )
         )
@@ -1728,11 +1761,28 @@ def test_first_strictly_post_delivery_monitor_can_confirm_command() -> None:
             revision=pending.revision,
         )
 
+        # Within the device-clock future-skew margin a matching sample is not
+        # causal proof (same rule as the queue boundary).
+        within_skew = delivered_at + timedelta(seconds=10)
         await runtime.async_process_monitor_state(
             NuveState(
                 available=True,
-                last_seen=delivered_at + timedelta(seconds=10),
-                sample_time=delivered_at + timedelta(seconds=10),
+                last_seen=within_skew,
+                sample_time=within_skew,
+                target_temperature=20.0,
+                records_received=1,
+            )
+        )
+        assert not pending.future.done()
+
+        beyond_skew = delivered_at + timedelta(
+            seconds=runtime_rules.MONITOR_FUTURE_SKEW_SECONDS + 1
+        )
+        await runtime.async_process_monitor_state(
+            NuveState(
+                available=True,
+                last_seen=beyond_skew,
+                sample_time=beyond_skew,
                 target_temperature=20.0,
                 records_received=1,
             )
@@ -1824,10 +1874,14 @@ def test_delivery_is_suppressed_if_readiness_changes_during_persistence() -> Non
         persist_started = asyncio.Event()
         persist_release = asyncio.Event()
 
+        candidates: list[dict[str, Any]] = []
+
         async def blocking_persist(candidate: dict[str, Any]) -> None:
-            assert candidate["uncertain_command"]["kind"] == "settings"
-            persist_started.set()
-            await persist_release.wait()
+            candidates.append(candidate)
+            if len(candidates) == 1:
+                assert candidate["uncertain_command"]["kind"] == "settings"
+                persist_started.set()
+                await persist_release.wait()
 
         runtime.async_set_persistence_listener(blocking_persist)
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
@@ -1841,9 +1895,11 @@ def test_delivery_is_suppressed_if_readiness_changes_during_persistence() -> Non
 
         response = await poll
         assert response == {}
-        with pytest.raises(CommandOutcomeUncertainError):
+        # Nothing was written to the device: the journal is durably withdrawn.
+        with pytest.raises(ControlNotReadyError):
             await command
-        assert runtime.uncertain_kind == "settings"
+        assert runtime.uncertain_kind is None
+        assert "uncertain_command" not in candidates[-1]
         await runtime.async_shutdown()
 
     asyncio.run(scenario())

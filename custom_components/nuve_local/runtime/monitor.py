@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Self
@@ -16,6 +17,7 @@ from .rules import (
     current_monitor_sample_time,
     latest_revision,
     monitor_gap_expired,
+    monitor_observed_at,
     monitor_sample_is_post_queue,
     valid_auto_pair,
     valid_humidity,
@@ -26,6 +28,10 @@ from .timers import OneShotTimer
 from .tracing import RuntimeTracer
 
 
+def _is_newer_than(observed_at: datetime, boundary: datetime | None) -> bool:
+    return boundary is None or observed_at > boundary
+
+
 class RuntimeMonitor(RuntimeSnapshots):
     """Prepare each monitor merge on an isolated shadow, persist, then commit it."""
 
@@ -34,17 +40,27 @@ class RuntimeMonitor(RuntimeSnapshots):
     async def async_process_monitor_state(self, state: NuveState) -> None:
         """Persist any canonical monitor merge before exposing telemetry or success."""
 
+        await self.async_process_monitor_states((state,))
+
+    async def async_process_monitor_states(self, states: Sequence[NuveState]) -> None:
+        """Apply one upload's records in order as a single durable transaction.
+
+        Each record keeps its own sample time and full-sync flag, so an earlier
+        full snapshot is never attributed to a later sparse record's timestamp.
+        """
+
         async with self._persistence.lock:
             pending = self._pending_command
             pending_kind = pending.kind if pending is not None else None
-            self._tracer.record(
-                "monitor_upload",
-                family="monitor",
-                result="full" if state.monitor_is_sync else "sparse",
-                at=state.last_seen,
-            )
             shadow, shadow_future = self._monitor_shadow()
-            shadow._merge_monitor_state_in_place(state)
+            for state in states:
+                self._tracer.record(
+                    "monitor_upload",
+                    family="monitor",
+                    result="full" if state.monitor_is_sync else "sparse",
+                    at=state.last_seen,
+                )
+                shadow._merge_monitor_state_in_place(state)
             if self.persistence_fault_latched:
                 # Keep read-only live telemetry available, but do not trust or
                 # expose any canonical mutation after an ambiguous disk result.
@@ -158,12 +174,14 @@ class RuntimeMonitor(RuntimeSnapshots):
 
         current = self.state
         received_at = state.last_seen or datetime.now(UTC)
-        self._note_monitor_upload(received_at)
         sample_time = current_monitor_sample_time(
             state.sample_time, received_at, self.state.sample_time
         )
         if sample_time is None:
             # Authentication/liveness is independent from telemetry authority.
+            # A rejected (missing, buffered, future or stale) sample is not
+            # monitor freshness: it must neither advance last_monitor_upload
+            # nor hide a telemetry gap from monitor_gap_expired.
             self.async_update_state(
                 replace(
                     current,
@@ -172,9 +190,11 @@ class RuntimeMonitor(RuntimeSnapshots):
                 )
             )
             return False
+        self._note_monitor_upload(received_at)
+        observed_at = monitor_observed_at(sample_time, received_at)
 
         monitor_fields, preserve_newer_temperature = self._monitor_fields(
-            state, sample_time=sample_time
+            state, observed_at=observed_at
         )
         self.async_update_state(
             replace(
@@ -187,11 +207,13 @@ class RuntimeMonitor(RuntimeSnapshots):
             )
         )
         if not preserve_newer_temperature and state.current_temperature is not None:
-            self.current_temperature_observed_at = sample_time
+            self.current_temperature_observed_at = observed_at
             self.current_temperature_source = "monitor"
         self._update_full_monitor_authority(state)
         confirmed = self._confirm_from_monitor(state)
-        persistent_changed = self._merge_monitor_into_baselines(state, sample_time=sample_time)
+        persistent_changed = self._merge_monitor_into_baselines(
+            state, sample_time=sample_time, observed_at=observed_at
+        )
         uncertainty_cleared = self._resolve_uncertainty_from_monitor(state)
         return confirmed or persistent_changed or uncertainty_cleared
 
@@ -204,13 +226,18 @@ class RuntimeMonitor(RuntimeSnapshots):
             self.authoritative_control_monitor_seen = False
 
     def _monitor_fields(
-        self, state: NuveState, *, sample_time: datetime
+        self, state: NuveState, *, observed_at: datetime
     ) -> tuple[dict[str, Any], bool]:
-        """Build a full or incremental monitor merge without mutating state."""
+        """Build a full or incremental monitor merge without mutating state.
+
+        ``observed_at`` is the sample projected onto the server clock, the same
+        domain as the settings and current-sensor receipt times it is ordered
+        against.
+        """
 
         current = self.state
         monitor_fields = {
-            "sample_time": sample_time,
+            "sample_time": state.sample_time,
             "current_temperature": state.current_temperature,
             "current_humidity": state.current_humidity,
             "target_temperature": state.target_temperature,
@@ -231,7 +258,7 @@ class RuntimeMonitor(RuntimeSnapshots):
         }
         preserve_newer_temperature = (
             self.current_temperature_observed_at is not None
-            and sample_time <= self.current_temperature_observed_at
+            and observed_at <= self.current_temperature_observed_at
         )
         if preserve_newer_temperature:
             # Settings and current-sensor uploads carry the same rounded room
@@ -241,7 +268,9 @@ class RuntimeMonitor(RuntimeSnapshots):
             monitor_fields["current_temperature"] = current.current_temperature
         if not state.monitor_is_sync:
             for key, value in tuple(monitor_fields.items()):
-                if value is None:
+                # An explicit sentinel (for example pressure 0.0) clears a stale
+                # value; only an omitted sparse field carries the old one forward.
+                if value is None and key not in state.cleared_fields:
                     monitor_fields[key] = getattr(current, key)
         return monitor_fields, preserve_newer_temperature
 
@@ -259,8 +288,15 @@ class RuntimeMonitor(RuntimeSnapshots):
             and state.system_type in SYSTEM_TYPE_NAMES
         )
 
-    def _merge_monitor_into_baselines(self, state: NuveState, *, sample_time: datetime) -> bool:
-        """Keep future whole-snapshot writes aligned with device-local changes."""
+    def _merge_monitor_into_baselines(
+        self, state: NuveState, *, sample_time: datetime, observed_at: datetime
+    ) -> bool:
+        """Keep future whole-snapshot writes aligned with device-local changes.
+
+        A monitor sample that may predate the latest accepted upload of a family
+        (compared on the server clock, under the transaction lock) is telemetry
+        only: it must not roll that newer uploaded baseline back.
+        """
 
         seen_at = sample_time
         pending = self._pending_command
@@ -269,17 +305,21 @@ class RuntimeMonitor(RuntimeSnapshots):
             and not pending.delivered
             and monitor_sample_is_post_queue(sample_time, pending.queued_at)
         )
-        changed = self._merge_monitor_settings_baseline(
-            state,
-            seen_at=seen_at,
-            pending=pending,
-            evidence_is_post_queue=evidence_is_post_queue,
-        )
-        if self._merge_monitor_auto_baseline(
-            state,
-            seen_at=seen_at,
-            pending=pending,
-            evidence_is_post_queue=evidence_is_post_queue,
+        changed = False
+        if _is_newer_than(observed_at, self.settings_upload_observed_at):
+            changed = self._merge_monitor_settings_baseline(
+                state,
+                seen_at=seen_at,
+                pending=pending,
+                evidence_is_post_queue=evidence_is_post_queue,
+            )
+        if _is_newer_than(observed_at, self.auto_mode_upload_observed_at) and (
+            self._merge_monitor_auto_baseline(
+                state,
+                seen_at=seen_at,
+                pending=pending,
+                evidence_is_post_queue=evidence_is_post_queue,
+            )
         ):
             changed = True
 
@@ -340,7 +380,8 @@ class RuntimeMonitor(RuntimeSnapshots):
 
         changed = False
         for key, value in updates.items():
-            if snapshot.get(key) == value:
+            # Monitor values are float32; the uploaded baseline is float64.
+            if values_match({key: value}, snapshot):
                 continue
             snapshot[key] = value
             if pending is not None and pending.kind == "settings" and not pending.delivered:
@@ -406,7 +447,7 @@ class RuntimeMonitor(RuntimeSnapshots):
                 return False
             changed = False
             for key, value in updates.items():
-                if snapshot.get(key) == value:
+                if values_match({key: value}, snapshot):
                     continue
                 snapshot[key] = value
                 if pending is not None and pending.kind == "auto" and not pending.delivered:

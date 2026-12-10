@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from ..errors import ControlNotReadyError
@@ -13,7 +13,7 @@ from ..models import NuveMode
 from ..protocol import next_revision, parse_auto_mode_baseline
 from .command_lifecycle import RuntimeCommands
 from .records import UncertainCommand
-from .rules import ACTIVE_SCHEDULE_TYPES, command_payload, latest_revision
+from .rules import ACTIVE_SCHEDULE_TYPES, command_payload, latest_revision, values_equivalent
 
 
 class RuntimeSnapshots(RuntimeCommands):
@@ -74,6 +74,7 @@ class RuntimeSnapshots(RuntimeCommands):
         self.settings_snapshot = incoming
         self.settings_revision = revision
         self.settings_revision_floor = latest_revision(self.settings_revision_floor, revision)
+        self.settings_upload_observed_at = received_at
         self._clear_bootstrap()
         if self.live_data_command_time is None:
             self.live_data_command_time = revision
@@ -102,7 +103,16 @@ class RuntimeSnapshots(RuntimeCommands):
             ),
             at=received_at,
         )
-        self._merge_settings_into_state(incoming, revision, observed_at=received_at)
+        # A coherent echo proves the body was received, not that the target or
+        # mode took effect (a schedule or clamp can still override it). Keep the
+        # live values monitor-owned so the baseline mismatch drives a monitor
+        # resync instead of displaying an unconfirmed command as current state.
+        self._merge_settings_into_state(
+            incoming,
+            revision,
+            observed_at=received_at,
+            preserve=permitted_changes if canonical_echo else frozenset(),
+        )
         if settings_result is not None:
             self.uncertain_command = None
             if pending is not None and pending.kind == "settings":
@@ -160,6 +170,7 @@ class RuntimeSnapshots(RuntimeCommands):
         self.auto_mode_snapshot = incoming
         self.auto_mode_revision = revision
         self.auto_revision_floor = latest_revision(self.auto_revision_floor, revision)
+        self.auto_mode_upload_observed_at = received_at
         if not canonical_echo:
             self.last_auto_mode_upload = received_at
             self.authoritative_control_monitor_seen = False
@@ -175,7 +186,11 @@ class RuntimeSnapshots(RuntimeCommands):
             ),
             at=received_at,
         )
-        self._merge_auto_into_state(incoming, revision)
+        self._merge_auto_into_state(
+            incoming,
+            revision,
+            preserve=permitted_changes if canonical_echo else frozenset(),
+        )
         if complete_pending:
             self._complete_pending("state_changed")
         else:
@@ -232,7 +247,9 @@ class RuntimeSnapshots(RuntimeCommands):
                 system.pop("wifiStrength", None)
             return projected
 
-        return control_projection(incoming) == control_projection(self.settings_snapshot)
+        return values_equivalent(
+            control_projection(incoming), control_projection(self.settings_snapshot)
+        )
 
     def _auto_snapshot_is_canonical_echo(
         self,
@@ -247,7 +264,7 @@ class RuntimeSnapshots(RuntimeCommands):
         expected = copy.deepcopy(self.auto_mode_snapshot)
         for key in permitted_changes:
             expected[key] = copy.deepcopy(incoming[key])
-        return incoming == expected
+        return values_equivalent(incoming, expected)
 
     def prepare_partial_settings(
         self,
@@ -262,13 +279,21 @@ class RuntimeSnapshots(RuntimeCommands):
             raise ControlNotReadyError
         full = copy.deepcopy(self.settings_snapshot)
         value = copy.deepcopy(snapshot)
-        value.pop("sn", None)
-        existing = full.get(section)
-        if isinstance(existing, dict):
-            merged = copy.deepcopy(existing)
-            merged.update(value)
-            value = merged
-        full[section] = value
+        sections: dict[str, dict[str, Any]] = {}
+        if section == "settings":
+            # The preference push identifies the thermostat and can carry the
+            # sibling backlight projection; neither belongs inside `settings`,
+            # whose exact key set HA commands and the uncertainty journal share.
+            value.pop("sn", None)
+            backlight = value.pop("backlight", None)
+            if isinstance(backlight, dict):
+                sections["backlight"] = backlight
+        sections[section] = value
+        for key, update in sections.items():
+            existing = full.get(key)
+            merged = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+            merged.update(update)
+            full[key] = merged
         revision = next_revision(
             latest_revision(self.settings_revision, self.settings_revision_floor),
             now=received_at,
@@ -280,17 +305,47 @@ class RuntimeSnapshots(RuntimeCommands):
         return revision, candidate, full
 
     def async_accept_partial_settings(
-        self, prepared_snapshot: dict[str, Any], *, prepared_revision: str
+        self,
+        prepared_snapshot: dict[str, Any],
+        *,
+        prepared_revision: str,
+        received_at: datetime | None = None,
     ) -> str:
-        """Commit a prepared device-preferences or HVAC-system merge."""
+        """Commit a prepared device-preferences or HVAC-system merge.
 
+        A partial push is a device-local edit. When it changes any section it
+        revokes full-monitor authority exactly like a changed full upload, and a
+        queued (undelivered) HA command for a changed section is withdrawn as
+        superseded instead of re-sending the stale value over the local edit.
+        """
+
+        received_at = received_at or datetime.now(UTC)
+        previous = self.settings_snapshot or {}
+        changed = frozenset(
+            key
+            for key in ("settings", "backlight", "system")
+            if not values_equivalent(prepared_snapshot.get(key), previous.get(key))
+        )
         revision = prepared_revision
         self.settings_snapshot = copy.deepcopy(prepared_snapshot)
         self.settings_revision = revision
         self.settings_revision_floor = latest_revision(self.settings_revision_floor, revision)
+        self.settings_upload_observed_at = received_at
+        if changed:
+            self.last_settings_upload = received_at
+            self.authoritative_control_monitor_seen = False
+        self._tracer.record(
+            "upload_echo",
+            family="settings",
+            result="changed" if changed else "canonical",
+            at=received_at,
+        )
         pending = self._pending_command
         if pending is not None and pending.kind == "settings" and not pending.delivered:
-            pending.payload = command_payload(self.settings_snapshot, pending.desired)
+            if changed & set(pending.desired):
+                self._complete_pending("state_changed")
+            else:
+                pending.payload = command_payload(self.settings_snapshot, pending.desired)
         self.async_update_state(replace(self.state, settings_revision=revision))
         return revision
 
@@ -370,23 +425,31 @@ class RuntimeSnapshots(RuntimeCommands):
                 self.bootstrap_armed_until = expires_at
                 self.bootstrap_settings_served = bootstrap["settings_served"]
                 self.bootstrap_auto_served = bootstrap["auto_served"]
-                self._schedule_bootstrap_expiry(expires_at)
+                # Expiry is armed when the persistence listener registers: an
+                # already-expired journal must not persist before it exists.
+                self._schedule_restored_bootstrap_expiry()
 
         uncertain = data.get("uncertain_command")
         if isinstance(uncertain, dict):
             kind = uncertain.get("kind")
             desired = uncertain.get("desired")
             delivered_at = uncertain.get("delivered_at")
+            journaled_at = uncertain.get("journaled_at")
+            prior_revision = uncertain.get("prior_revision")
             if (
                 kind in ("settings", "auto")
                 and isinstance(desired, dict)
                 and (delivered_at is None or isinstance(delivered_at, datetime))
+                and (journaled_at is None or isinstance(journaled_at, datetime))
+                and (prior_revision is None or isinstance(prior_revision, str))
             ):
                 self.uncertain_command = UncertainCommand(
                     kind=kind,
                     desired=copy.deepcopy(desired),
                     delivered_at=delivered_at,
                     revision=uncertain.get("revision"),
+                    journaled_at=journaled_at,
+                    prior_revision=prior_revision,
                 )
 
     def _merge_settings_into_state(
@@ -395,6 +458,7 @@ class RuntimeSnapshots(RuntimeCommands):
         revision: str,
         *,
         observed_at: datetime | None = None,
+        preserve: frozenset[str] = frozenset(),
     ) -> None:
         current = self.state
         accept_temperature = observed_at is not None and (
@@ -415,6 +479,13 @@ class RuntimeSnapshots(RuntimeCommands):
             # that interval the same upload falls back to requestedTemp. Monitor
             # telemetry remains the authority for the effective scheduled target.
             target_temperature = current.target_temperature
+        if "temp" in preserve and current.target_temperature is not None:
+            target_temperature = current.target_temperature
+        mode = (
+            current.mode
+            if "mode_id" in preserve and current.mode is not None
+            else NuveMode(settings["mode_id"])
+        )
         self.async_update_state(
             replace(
                 current,
@@ -429,17 +500,34 @@ class RuntimeSnapshots(RuntimeCommands):
                     if observed_at is not None
                     else current.current_humidity
                 ),
-                mode=NuveMode(settings["mode_id"]),
+                mode=mode,
                 settings_revision=revision,
             )
         )
 
-    def _merge_auto_into_state(self, settings: dict[str, Any], revision: str) -> None:
+    def _merge_auto_into_state(
+        self,
+        settings: dict[str, Any],
+        revision: str,
+        *,
+        preserve: frozenset[str] = frozenset(),
+    ) -> None:
+        current = self.state
+        low = current.auto_temperature_low
+        high = current.auto_temperature_high
         self.async_update_state(
             replace(
-                self.state,
-                auto_temperature_low=float(settings["auto_temp_low"]),
-                auto_temperature_high=float(settings["auto_temp_high"]),
+                current,
+                auto_temperature_low=(
+                    low
+                    if "auto_temp_low" in preserve and low is not None
+                    else float(settings["auto_temp_low"])
+                ),
+                auto_temperature_high=(
+                    high
+                    if "auto_temp_high" in preserve and high is not None
+                    else float(settings["auto_temp_high"])
+                ),
                 settings_revision=revision,
             )
         )

@@ -13,6 +13,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from homeassistant.exceptions import HomeAssistantError, UnsupportedStorageVersionError
 from homeassistant.helpers.storage import Store
 
 from .commands import valid_backlight, valid_device_settings, valid_fan, valid_mode_id
@@ -21,6 +22,7 @@ from .const import (
 )
 from .protocol import (
     NuveProtocolError,
+    next_revision,
     parse_auto_mode_baseline,
     parse_revision,
     parse_settings_upload,
@@ -32,6 +34,21 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 PAYLOAD_SCHEMA_VERSION = 3
+# Metadata added by _build_storage_envelope around the runtime projection.
+_ENVELOPE_KEYS = frozenset(
+    {
+        "storage_schema",
+        "commit_id",
+        "serial_binding",
+        "saved_at",
+        "complete",
+        "settings_sha256",
+        "auto_mode_sha256",
+        "initial_capture",
+        "previous_good",
+        "payload_sha256",
+    }
+)
 
 
 class StoredBaselines(TypedDict, total=False):
@@ -74,7 +91,17 @@ class NuveBaselineStore:
         existed_before_load = await self._hass.async_add_executor_job(
             os.path.exists, self._store.path
         )
-        raw = await self._store.async_load()
+        try:
+            raw = await self._store.async_load()
+        except UnsupportedStorageVersionError:
+            _LOGGER.error("Nuve baseline storage was written by a newer, unsupported version")
+            return {"persistence_fault": True}
+        except (HomeAssistantError, KeyError, TypeError) as err:
+            # HA renames JSON-corrupt files and returns None itself; anything
+            # else (I/O errors, a malformed Store wrapper) must degrade setup to
+            # read-only telemetry instead of failing the config entry.
+            _LOGGER.error("Nuve baseline storage could not be read (%s)", type(err).__name__)
+            return {"persistence_fault": True}
         if raw is None:
             if existed_before_load:
                 _LOGGER.error("Nuve baseline storage existed but Home Assistant could not load it")
@@ -102,11 +129,45 @@ class NuveBaselineStore:
             restored["recovered_from_previous"] = True
             self._last_good_envelope = copy.deepcopy(previous)
             _LOGGER.warning("Recovered Nuve baselines from the previous-good copy after: %s", err)
+            await self._async_reseal_recovered(previous, restored)
             return restored
 
         # Preserve even a valid empty envelope as the next recovery predecessor.
         self._last_good_envelope = copy.deepcopy(raw)
         return restored
+
+    async def _async_reseal_recovered(
+        self, previous: dict[str, Any], restored: StoredBaselines
+    ) -> None:
+        """Commit a recovered previous-good copy as the new current envelope.
+
+        Otherwise the corrupt current envelope is never replaced (a latched
+        session refuses every write) and each reload re-latches forever. This
+        session stays read-only, because the lost write could have journaled a
+        command; the next reload starts from the resealed copy. Revision floors
+        are raised to the recovery time so any revision issued by the lost
+        write is superseded rather than reused.
+        """
+
+        data = {
+            key: copy.deepcopy(value)
+            for key, value in previous.items()
+            if key not in _ENVELOPE_KEYS
+        }
+        recovery_floor = next_revision(None, now=datetime.now(UTC))
+        for key in ("settings_revision_floor", "auto_revision_floor"):
+            current = data.get(key)
+            floor = max(current, recovery_floor) if isinstance(current, str) else recovery_floor
+            data[key] = floor
+            restored[key] = floor  # type: ignore[literal-required]
+        try:
+            await self.async_save(data)
+        except (NuveProtocolError, HomeAssistantError, OSError) as err:
+            _LOGGER.error(
+                "Nuve recovered baselines could not be resealed (%s); the next reload "
+                "will recover again",
+                type(err).__name__,
+            )
 
     async def async_save(self, data: dict[str, Any]) -> None:
         """Atomically save an already validated runtime projection."""
@@ -169,7 +230,10 @@ def _validate_current_envelope(raw: dict[str, Any], *, serial: str) -> StoredBas
     restored = _validate_baseline_sections(raw, serial=serial)
     restored.update(_validate_runtime_metadata(raw))
     _validate_initial_capture(raw, serial=serial)
-    uncertain = _validate_uncertain_command(raw.get("uncertain_command"))
+    uncertain = _validate_uncertain_command(
+        raw.get("uncertain_command"),
+        saved_at=_parse_aware_datetime(raw.get("saved_at"), name="saved_at"),
+    )
     if uncertain is not None:
         restored["uncertain_command"] = uncertain
     return restored
@@ -313,7 +377,7 @@ def _validate_initial_capture(raw: dict[str, Any], *, serial: str) -> None:
         raise NuveProtocolError("initial firmware version is invalid")
 
 
-def _validate_uncertain_command(value: Any) -> dict[str, Any] | None:
+def _validate_uncertain_command(value: Any, *, saved_at: datetime) -> dict[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, dict):
@@ -328,18 +392,39 @@ def _validate_uncertain_command(value: Any) -> dict[str, Any] | None:
         if raw_delivered_at is None
         else _parse_aware_datetime(raw_delivered_at, name="uncertain command delivery time")
     )
-    revision = value.get("revision")
-    if revision is not None:
-        if not isinstance(revision, str):
-            raise NuveProtocolError("uncertain command revision is invalid")
-        parse_revision(revision)
+    revision = _optional_revision(value.get("revision"), name="uncertain command revision")
+    prior_revision = _optional_revision(
+        value.get("prior_revision"), name="uncertain command prior revision"
+    )
+    raw_journaled_at = value.get("journaled_at")
+    journaled_at = (
+        _parse_aware_datetime(raw_journaled_at, name="uncertain command journal time")
+        if raw_journaled_at is not None
+        else None
+    )
+    if journaled_at is None and delivered_at is None:
+        # A journal written before journaled_at existed was durable no later
+        # than this envelope's save time, which is therefore a sound (merely
+        # conservative) upper bound for when its body could have been sent.
+        journaled_at = saved_at
     _validate_uncertain_desired(kind, desired)
     return {
         "kind": kind,
         "desired": copy.deepcopy(desired),
         "delivered_at": delivered_at,
         "revision": revision,
+        "journaled_at": journaled_at,
+        "prior_revision": prior_revision,
     }
+
+
+def _optional_revision(value: Any, *, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise NuveProtocolError(f"{name} is invalid")
+    parse_revision(value)
+    return value
 
 
 def _parse_aware_datetime(value: Any, *, name: str) -> datetime:
@@ -412,6 +497,11 @@ def _build_storage_envelope(
     """Wrap runtime state with immutable capture and recovery metadata."""
 
     envelope = copy.deepcopy(data)
+    if "auto_mode" in envelope:
+        # Hash the same float projection validation restores; an integral
+        # bound (19 rather than 19.0) would otherwise fail its own integrity
+        # hash on the next load.
+        envelope["auto_mode"] = parse_auto_mode_baseline(envelope["auto_mode"])
     envelope["storage_schema"] = PAYLOAD_SCHEMA_VERSION
     envelope["commit_id"] = uuid.uuid4().hex
     envelope["serial_binding"] = serial
@@ -420,8 +510,8 @@ def _build_storage_envelope(
 
     if "settings" in data:
         envelope["settings_sha256"] = _canonical_hash(data["settings"])
-    if "auto_mode" in data:
-        envelope["auto_mode_sha256"] = _canonical_hash(data["auto_mode"])
+    if "auto_mode" in envelope:
+        envelope["auto_mode_sha256"] = _canonical_hash(envelope["auto_mode"])
 
     prior_initial = previous.get("initial_capture") if previous is not None else None
     if isinstance(prior_initial, dict):
