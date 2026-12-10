@@ -198,8 +198,15 @@ class RuntimeReadiness(RuntimeState):
         )
 
     def _effective_technician_url(self) -> str | None:
-        """Use a configured QR target only after baseline capture is complete."""
+        """Use a configured QR target only after baseline capture is complete.
 
-        if self.has_settings_baseline and valid_technician_url(self.contractor_url):
-            return self.contractor_url
+        ``contractor_url`` is an optional override: when it is unset or blank the
+        attested stock URL is echoed unchanged. Sending an empty ``qr_url`` would
+        wipe the device's Technician Access URL. Only the stock URL itself may be
+        legitimately empty, when commissioning verified it as empty.
+        """
+
+        override = self.contractor_url
+        if self.has_settings_baseline and override and valid_technician_url(override):
+            return override
         return self.bootstrap_technician_url

@@ -707,7 +707,7 @@
   "unique_id_suffix": "auto_temperature_low"
  },
  {
-  "device_class": "temperature",
+  "device_class": "temperature_delta",
   "entity_category": "diagnostic",
   "entity_registry_enabled_default": false,
   "has_entity_name": true,
@@ -821,7 +821,7 @@
   "unique_id_suffix": "configured_heating_stages"
  },
  {
-  "device_class": "temperature",
+  "device_class": "temperature_delta",
   "entity_category": "diagnostic",
   "entity_registry_enabled_default": false,
   "has_entity_name": true,
@@ -1019,7 +1019,7 @@
   "unique_id_suffix": "firmware_version"
  },
  {
-  "device_class": "temperature",
+  "device_class": "temperature_delta",
   "entity_category": "diagnostic",
   "entity_registry_enabled_default": false,
   "has_entity_name": true,
@@ -1145,7 +1145,7 @@
   "unique_id_suffix": "mcu_temperature"
  },
  {
-  "device_class": "temperature",
+  "device_class": "temperature_delta",
   "entity_category": "diagnostic",
   "entity_registry_enabled_default": false,
   "has_entity_name": true,
@@ -1267,7 +1267,7 @@
   "unique_id_suffix": "target_temperature"
  },
  {
-  "device_class": "temperature",
+  "device_class": "temperature_delta",
   "entity_category": "diagnostic",
   "entity_registry_enabled_default": false,
   "has_entity_name": true,

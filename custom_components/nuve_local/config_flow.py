@@ -70,6 +70,12 @@ _DNS_NAME = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?"
 )
 _OPEN_PAIRING_WINDOW = "open_pairing_window"
+_CONTRACTOR_KEYS = (
+    CONF_CONTRACTOR_BRAND,
+    CONF_CONTRACTOR_PHONE,
+    CONF_CONTRACTOR_URL,
+    CONF_CONTRACTOR_LOGO_PATH,
+)
 
 
 def _profile_selector() -> selector.SelectSelector:
@@ -119,28 +125,50 @@ def _connection_schema(profile: str, defaults: dict[str, Any] | None = None) -> 
     return vol.Schema(fields)
 
 
+_TEMP_CORRECTION_OPTIONS = ["1", "2", "3"]
+
+
+def _suggested(value: Any) -> dict[str, Any] | None:
+    """Prefill a field without a voluptuous default.
+
+    A default is re-inserted whenever the frontend omits a field, so an optional
+    text field with a default can never be cleared. A suggested value is only
+    shown; a cleared field is simply absent from the submission.
+    """
+
+    return {"suggested_value": value} if value not in (None, "") else None
+
+
 def _commissioning_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     """Return the firmware checks required before the first state capture."""
 
     defaults = defaults or {}
+    firmware = defaults.get(CONF_BOOTSTRAP_FIRMWARE_VERSION)
     correction = defaults.get(CONF_TEMP_CORRECTION_VERSION)
     if correction is not None:
         correction = str(correction)
+    # Required selects are prefilled only with a value they can actually offer.
     return vol.Schema(
         {
             vol.Required(
                 CONF_BOOTSTRAP_FIRMWARE_VERSION,
-                default=defaults.get(CONF_BOOTSTRAP_FIRMWARE_VERSION, ""),
+                description=_suggested(
+                    firmware if firmware in BOOTSTRAP_FIRMWARE_ALLOWLIST else None
+                ),
             ): selector.SelectSelector(
                 selector.SelectSelectorConfig(options=sorted(BOOTSTRAP_FIRMWARE_ALLOWLIST))
             ),
             vol.Required(
                 CONF_TEMP_CORRECTION_VERSION,
-                default=correction or "",
-            ): selector.SelectSelector(selector.SelectSelectorConfig(options=["1", "2", "3"])),
+                description=_suggested(
+                    correction if correction in _TEMP_CORRECTION_OPTIONS else None
+                ),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=_TEMP_CORRECTION_OPTIONS)
+            ),
             vol.Optional(
                 CONF_BOOTSTRAP_TECHNICIAN_URL,
-                default=defaults.get(CONF_BOOTSTRAP_TECHNICIAN_URL, ""),
+                description=_suggested(defaults.get(CONF_BOOTSTRAP_TECHNICIAN_URL)),
             ): str,
             vol.Required(
                 CONF_BOOTSTRAP_METADATA_CONFIRMED,
@@ -190,17 +218,8 @@ def _contractor_schema(defaults: dict[str, Any]) -> vol.Schema:
 
     return vol.Schema(
         {
-            vol.Optional(
-                CONF_CONTRACTOR_BRAND, default=defaults.get(CONF_CONTRACTOR_BRAND, "")
-            ): str,
-            vol.Optional(
-                CONF_CONTRACTOR_PHONE, default=defaults.get(CONF_CONTRACTOR_PHONE, "")
-            ): str,
-            vol.Optional(CONF_CONTRACTOR_URL, default=defaults.get(CONF_CONTRACTOR_URL, "")): str,
-            vol.Optional(
-                CONF_CONTRACTOR_LOGO_PATH,
-                default=defaults.get(CONF_CONTRACTOR_LOGO_PATH, ""),
-            ): str,
+            vol.Optional(key, description=_suggested(defaults.get(key))): str
+            for key in _CONTRACTOR_KEYS
         }
     )
 
@@ -215,9 +234,10 @@ def _network_schema(defaults: dict[str, Any]) -> vol.Schema:
                 default=deployment_profile(defaults),
             ): _profile_selector(),
             vol.Required(CONF_THERMOSTAT_IP, default=defaults.get(CONF_THERMOSTAT_IP, "")): str,
+            # Clearing the proxy address is how a user switches to direct TLS.
             vol.Optional(
                 CONF_TRUSTED_PROXY_IP,
-                default=defaults.get(CONF_TRUSTED_PROXY_IP, ""),
+                description=_suggested(defaults.get(CONF_TRUSTED_PROXY_IP)),
             ): str,
             vol.Required(CONF_LISTEN_HOST, default=defaults.get(CONF_LISTEN_HOST, "")): str,
             vol.Required(
@@ -233,8 +253,12 @@ def _network_schema(defaults: dict[str, Any]) -> vol.Schema:
                 CONF_API_HOSTNAME,
                 default=defaults.get(CONF_API_HOSTNAME, DEFAULT_API_HOSTNAME),
             ): str,
-            vol.Optional(CONF_CERTIFICATE, default=defaults.get(CONF_CERTIFICATE, "")): str,
-            vol.Optional(CONF_PRIVATE_KEY, default=defaults.get(CONF_PRIVATE_KEY, "")): str,
+            vol.Optional(
+                CONF_CERTIFICATE, description=_suggested(defaults.get(CONF_CERTIFICATE))
+            ): str,
+            vol.Optional(
+                CONF_PRIVATE_KEY, description=_suggested(defaults.get(CONF_PRIVATE_KEY))
+            ): str,
         }
     )
 
@@ -294,9 +318,13 @@ def _normalize_thermostat_https_port(prepared: dict[str, Any], profile: str) -> 
     return {}
 
 
-def _normalize_temp_correction_version(user_input: dict[str, Any]) -> dict[str, str]:
-    """Normalize the serializable selector value before semantic validation."""
+def _normalize_commissioning_values(user_input: dict[str, Any]) -> dict[str, str]:
+    """Normalize serializable commissioning values before semantic validation."""
 
+    # The frontend omits a cleared optional field. A cleared technician URL is
+    # the attested empty stock value, never "keep the previous URL".
+    if user_input.get(CONF_BOOTSTRAP_TECHNICIAN_URL) is None:
+        user_input[CONF_BOOTSTRAP_TECHNICIAN_URL] = ""
     try:
         user_input[CONF_TEMP_CORRECTION_VERSION] = _strict_optional_integer(
             user_input.get(CONF_TEMP_CORRECTION_VERSION, "")
@@ -307,23 +335,28 @@ def _normalize_temp_correction_version(user_input: dict[str, Any]) -> dict[str, 
 
 
 def _normalize_contractor_values(user_input: dict[str, Any]) -> None:
-    """Trim optional display values without inventing missing metadata."""
+    """Trim optional display values; a field cleared in the form becomes empty.
 
-    for key in (
-        CONF_CONTRACTOR_BRAND,
-        CONF_CONTRACTOR_PHONE,
-        CONF_CONTRACTOR_URL,
-        CONF_CONTRACTOR_LOGO_PATH,
-    ):
-        if isinstance(value := user_input.get(key), str):
-            user_input[key] = value.strip()
+    The frontend omits a cleared optional field. Options are merged over the
+    previous options, so an omitted key would otherwise keep its old value.
+    """
+
+    for key in _CONTRACTOR_KEYS:
+        value = user_input.get(key)
+        user_input[key] = value.strip() if isinstance(value, str) else ""
 
 
 def _detect_listen_host(target_ip: str) -> str:
-    """Return the local address selected by the kernel route without sending data."""
+    """Return the local address selected by the kernel route without sending data.
 
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.connect((target_ip, 9))
+    The target must be one literal IPv4 or IPv6 address. A blank target would
+    otherwise "connect" to the loopback interface and yield 127.0.0.1.
+    """
+
+    target = ipaddress.ip_address(target_ip.strip())
+    family = socket.AF_INET6 if target.version == 6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        probe.connect((str(target), 9))
         local_ip = str(probe.getsockname()[0])
     ipaddress.ip_address(local_ip)
     return local_ip
@@ -416,6 +449,7 @@ def _prepare_network_config(
 
     errors: dict[str, str] = {}
     errors.update(_normalize_thermostat_https_port(prepared, profile))
+    detection_errors: dict[str, str] = {}
     if not prepared.get(CONF_LISTEN_HOST):
         target = (
             prepared.get(CONF_TRUSTED_PROXY_IP)
@@ -423,11 +457,14 @@ def _prepare_network_config(
             else prepared.get(CONF_THERMOSTAT_IP)
         )
         try:
-            prepared[CONF_LISTEN_HOST] = _detect_listen_host(str(target))
+            prepared[CONF_LISTEN_HOST] = _detect_listen_host(str(target or ""))
         except OSError, ValueError:
-            errors[CONF_LISTEN_HOST] = "listen_address_unavailable"
+            detection_errors[CONF_LISTEN_HOST] = "listen_address_unavailable"
     errors.update(_validate_network_config(prepared))
     errors.update(_validate_profile_network(prepared))
+    # Explain why the omitted listener address is missing, rather than calling
+    # the absent value an invalid IP address.
+    errors.update(detection_errors)
     if CONF_API_HOSTNAME not in errors:
         prepared[CONF_API_HOSTNAME] = _normalize_api_hostname(prepared[CONF_API_HOSTNAME])
     if not errors and profile == DEPLOYMENT_PROFILE_REVERSE_PROXY:
@@ -586,7 +623,7 @@ class NuveLocalConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             commissioning = dict(user_input)
-            errors = _normalize_temp_correction_version(commissioning)
+            errors = _normalize_commissioning_values(commissioning)
             errors.update(_validate_bootstrap_config(commissioning))
             if not errors:
                 serial = self._entry_data[CONF_SERIAL]
@@ -737,7 +774,7 @@ class NuveLocalOptionsFlow(OptionsFlowWithReload):
         errors: dict[str, str] = {}
         if user_input is not None:
             values = dict(user_input)
-            errors = _normalize_temp_correction_version(values)
+            errors = _normalize_commissioning_values(values)
             errors.update(_validate_bootstrap_config(values))
             if not errors:
                 return self._save(values)

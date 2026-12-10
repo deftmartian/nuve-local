@@ -169,6 +169,16 @@ class NuveBaselineStore:
                 type(err).__name__,
             )
 
+    async def async_remove(self) -> None:
+        """Delete the private baseline file when its config entry is removed.
+
+        Home Assistant's Store cancels any pending delayed write and treats an
+        already-missing file as removed.
+        """
+
+        await self._store.async_remove()
+        self._last_good_envelope = None
+
     async def async_save(self, data: dict[str, Any]) -> None:
         """Atomically save an already validated runtime projection."""
 

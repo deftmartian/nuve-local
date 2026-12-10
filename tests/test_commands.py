@@ -144,10 +144,20 @@ def test_device_settings_partial_and_complete() -> None:
     ):
         assert not valid_device_settings(bad, complete=False)
 
-    same_times = {**complete, "nightModeStart": "22:00", "nightModeEnd": "22:00:00"}
+    same_times = {
+        **complete,
+        "nightModeEnabled": True,
+        "nightModeStart": "22:00",
+        "nightModeEnd": "22:00:00",
+    }
     assert not valid_device_settings(same_times, complete=True)
     with pytest.raises(NuveProtocolError):
         _validate_uncertain_desired("settings", {"settings": same_times})
+    # A disabled, never-configured interval is the device's own valid state; an
+    # unrelated write journals it unchanged and must survive restart.
+    unconfigured = {**same_times, "nightModeEnabled": False}
+    assert valid_device_settings(unconfigured, complete=True)
+    _validate_uncertain_desired("settings", {"settings": unconfigured})
     for key, bad in (("speaker", 101), ("temperatureUnit", 2), ("currentTimezone", 5)):
         with pytest.raises(NuveProtocolError):
             _validate_uncertain_desired("settings", {"settings": {**complete, key: bad}})

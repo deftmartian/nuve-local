@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.exceptions import ConfigEntryNotReady
 
+from .commissioning import thermostat_https_authority
 from .const import (
     CONF_AUTOMATIC_BASELINE_CAPTURE,
     CONF_BOOTSTRAP_FIRMWARE_VERSION,
@@ -77,13 +78,22 @@ async def _async_load_contractor_logo(
     )
     if not all(isinstance(value, str) and value for value in contractor_values):
         return None
+    # The firmware downloads the logo from an absolute thermostat-facing URL. Without
+    # a known HTTPS authority /api/sync/getContractorInfo answers 404, so the
+    # contractor details must not be reported ready.
+    if thermostat_https_authority(config) is None:
+        _LOGGER.warning(
+            "Contractor details need the thermostat-facing HTTPS port; set it in the "
+            "network options to serve them"
+        )
+        return None
     try:
         logo = await hass.async_add_executor_job(
             load_validated_contractor_logo,
             config[CONF_CONTRACTOR_LOGO_PATH],
         )
-    except ContractorLogoError, OSError:
-        _LOGGER.warning("The configured contractor logo is unavailable or invalid")
+    except (ContractorLogoError, OSError) as err:
+        _LOGGER.warning("The configured contractor logo is unavailable or invalid: %s", err)
         return None
     runtime.contractor_info_ready = True
     return logo
@@ -177,14 +187,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: NuveConfigEntry) -> bool
             hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, async_stop_listener),
         )
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+        repair_manager = NuveRepairManager(hass, entry.entry_id, runtime)
+        _own_cleanup(entry, cleanups, repair_manager.shutdown)
+        repair_manager.start()
     except BaseException:
         await _async_run_setup_cleanups(cleanups)
         await server.async_stop()
         raise
-
-    repair_manager = NuveRepairManager(hass, entry.entry_id, runtime)
-    repair_manager.start()
-    entry.async_on_unload(repair_manager.shutdown)
     return True
 
 
@@ -203,9 +213,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: NuveConfigEntry) -> boo
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: NuveConfigEntry) -> None:
-    """Remove persistent Repairs issues owned by a deleted config entry."""
+    """Remove the Repairs issues and private baselines owned by a deleted entry.
+
+    The baseline file holds the device's settings (including its Wi-Fi network
+    name); a deleted entry must not leave it orphaned in ``.storage``.
+    """
 
     delete_entry_issues(hass, entry.entry_id)
+    store = NuveBaselineStore(hass, entry.entry_id, serial=str(entry.data.get(CONF_SERIAL, "")))
+    await store.async_remove()
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: NuveConfigEntry) -> bool:

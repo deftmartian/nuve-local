@@ -93,7 +93,12 @@ class NuveIndexSelect(NuveEntity, SelectEntity):
         description = self.entity_description
         value = self._runtime.setting(description.section, description.field)
         options = self.options
-        return options[value] if isinstance(value, int) and 0 <= value < len(options) else None
+        # bool is an int subclass; a boolean must never select options[0]/[1].
+        return (
+            options[value]
+            if not isinstance(value, bool) and isinstance(value, int) and 0 <= value < len(options)
+            else None
+        )
 
     @property
     def available(self) -> bool:

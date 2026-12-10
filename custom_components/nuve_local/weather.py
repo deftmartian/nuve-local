@@ -26,6 +26,13 @@ _CONDITION_ICONS: dict[str, tuple[str, str]] = {
     "lightning-rainy": ("11", "thunderstorm with rain"),
     "snowy": ("13", "snow"),
     "snowy-rainy": ("13", "snow and rain"),
+    # OpenWeather has no wind or hail icon of its own: squalls and other
+    # atmosphere codes (7xx, including tornado) use 50, and freezing rain/hail
+    # uses 13. Reuse only those already-allowlisted icon families.
+    "windy": ("50", "windy"),
+    "windy-variant": ("04", "windy and cloudy"),
+    "hail": ("13", "hail"),
+    "exceptional": ("50", "exceptional conditions"),
 }
 
 

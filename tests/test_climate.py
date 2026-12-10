@@ -216,7 +216,7 @@ def test_climate_rejects_off_grid_temperature() -> None:
         entity = NuveClimate(runtime)
         assert entity.target_temperature_step == 1.0
         with pytest.raises(ServiceValidationError):
-            await entity.async_set_temperature(**{ATTR_TEMPERATURE: 21.5})
+            await entity.async_set_temperature(**{ATTR_TEMPERATURE: 22.5})
         with pytest.raises(ServiceValidationError):
             await entity.async_set_temperature(**{ATTR_TEMPERATURE: 21.23})
         await runtime.async_shutdown()

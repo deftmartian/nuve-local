@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Collection
+from typing import Any, Literal
 
 from .const import (
     BACKLIGHT_KEYS,
@@ -26,30 +26,60 @@ from .protocol import DEVICE_SETTINGS_KEYS, NuveProtocolError, normalize_night_m
 CONTROL_SAFE_MODES = frozenset({NuveMode.COOL, NuveMode.HEAT, NuveMode.AUTO, NuveMode.OFF})
 _SAFE_MODE_IDS = frozenset(int(mode) for mode in CONTROL_SAFE_MODES)
 
+# The two firmware display grids. The Home QV4 handlers step the active slider by
+# one display degree: whole Celsius, or — with the display in Fahrenheit — whole
+# Fahrenheit, which the firmware writes as its exact canonical-Celsius conversion
+# (74 F as 23.333... C).
+TemperatureGrid = Literal["celsius", "fahrenheit"]
+CELSIUS_GRID: tuple[TemperatureGrid, ...] = ("celsius",)
+FAHRENHEIT_GRID: tuple[TemperatureGrid, ...] = ("fahrenheit",)
+FIRMWARE_GRIDS: tuple[TemperatureGrid, ...] = ("celsius", "fahrenheit")
+# Representation error tolerated when matching a grid stop. Home Assistant's own
+# unit conversion divides by 1.8, which is inexact in binary floating point.
+_GRID_TOLERANCE = 1e-7
+
+
+def _grid_stop_celsius(temperature: float, grid: TemperatureGrid) -> float | None:
+    """Return the exact canonical Celsius of the grid stop at ``temperature``."""
+
+    display = temperature if grid == "celsius" else temperature * 9.0 / 5.0 + 32.0
+    stop = round(display / TARGET_TEMPERATURE_STEP) * TARGET_TEMPERATURE_STEP
+    if not math.isclose(display, stop, abs_tol=_GRID_TOLERANCE):
+        return None
+    return float(stop) if grid == "celsius" else (stop - 32.0) * 5.0 / 9.0
+
 
 def validated_command_celsius(
     value: Any,
     *,
     minimum: float,
     maximum: float,
+    grids: Collection[TemperatureGrid] = FIRMWARE_GRIDS,
 ) -> float:
-    """Return one whole-degree Celsius command value inside an exact range."""
+    """Return one canonical-Celsius grid stop inside an exact Celsius range.
+
+    The value must lie on one of ``grids``; the result is snapped to that stop's
+    exact canonical value so a Home Assistant unit round trip cannot leak
+    representation error onto the wire. The range is always the firmware's
+    Celsius range, so a Fahrenheit stop outside it (64 F < 18 C) is rejected.
+    """
 
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("invalid command temperature")
     temperature = float(value)
-    if (
-        not math.isfinite(temperature)
-        or temperature < minimum
-        or temperature > maximum
-        or not math.isclose(
-            temperature / TARGET_TEMPERATURE_STEP,
-            round(temperature / TARGET_TEMPERATURE_STEP),
-            abs_tol=1e-7,
-        )
-    ):
+    if not math.isfinite(temperature):
         raise ValueError("invalid command temperature")
-    return temperature
+    canonical = next(
+        (
+            stop
+            for grid in FIRMWARE_GRIDS
+            if grid in grids and (stop := _grid_stop_celsius(temperature, grid)) is not None
+        ),
+        None,
+    )
+    if canonical is None or not minimum <= canonical <= maximum:
+        raise ValueError("invalid command temperature")
+    return canonical
 
 
 def _int_in(value: Any, low: int, high: int) -> bool:
@@ -158,12 +188,21 @@ def valid_device_settings(value: Any, *, complete: bool) -> bool:
         return False
     if not _known_fields_valid(value, _SETTINGS_FIELD_CHECKS):
         return False
-    # A whole subsection must keep distinct night-mode times; partial changes are
-    # checked after merging into the baseline.
-    return not complete or (
-        normalize_night_mode_time(value["nightModeStart"], name="nightModeStart")
-        != normalize_night_mode_time(value["nightModeEnd"], name="nightModeEnd")
+    # A whole subsection with night mode enabled must keep distinct night-mode
+    # times. A disabled, never-configured interval may legitimately be equal on
+    # the device and is carried through unrelated writes unchanged. Partial
+    # changes are checked after merging into the baseline.
+    return (
+        not complete or value.get("nightModeEnabled") is False or not _night_mode_times_equal(value)
     )
+
+
+def _night_mode_times_equal(settings: dict[str, Any]) -> bool:
+    """Return whether start and end name the same minute (raises when malformed)."""
+
+    return normalize_night_mode_time(
+        settings.get("nightModeStart"), name="nightModeStart"
+    ) == normalize_night_mode_time(settings.get("nightModeEnd"), name="nightModeEnd")
 
 
 def validated_settings_changes(changes: dict[str, Any]) -> dict[str, Any]:
@@ -232,12 +271,21 @@ def expand_settings_changes(baseline: dict[str, Any], changes: dict[str, Any]) -
         expanded[section] = merged
     settings = expanded.get("settings")
     if isinstance(settings, dict):
+        requested = changes["settings"]
+        # Equal times are rejected only when they would describe an active or
+        # edited interval, as the device's night-mode page does. An unrelated
+        # write must not be blocked by the device's own unconfigured interval.
+        night_mode_touched = (
+            "nightModeStart" in requested
+            or "nightModeEnd" in requested
+            or requested.get("nightModeEnabled") is True
+            or settings.get("nightModeEnabled") is not False
+        )
         try:
-            start = normalize_night_mode_time(settings.get("nightModeStart"), name="nightModeStart")
-            end = normalize_night_mode_time(settings.get("nightModeEnd"), name="nightModeEnd")
+            equal = _night_mode_times_equal(settings)
         except NuveProtocolError as err:
             raise ControlNotReadyError from err
-        if start == end:
+        if equal and night_mode_touched:
             raise ControlNotReadyError
     return expanded
 

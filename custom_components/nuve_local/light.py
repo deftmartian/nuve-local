@@ -20,7 +20,18 @@ from .data import NuveConfigEntry
 from .entity import NuveEntity
 from .runtime import NuveRuntime
 
+# Firmware fixed-shade hue #FF8200. Shade indices 0..4 render this hue at
+# saturation index / 4; index 5 is the stored free hue at full saturation.
 FIXED_SHADE_HUE = 30.58823529411765
+FREE_COLOR_SHADE = 5
+FIXED_SHADE_STEP = 25.0
+# Home Assistant rounds hs_color state attributes to three decimals, so a scene
+# that captured the fixed hue restores it within this tolerance.
+_FIXED_HUE_TOLERANCE = 0.01
+
+
+def _is_fixed_hue(hue: float) -> bool:
+    return math.isclose(hue % 360.0, FIXED_SHADE_HUE, abs_tol=_FIXED_HUE_TOLERANCE)
 
 
 async def async_setup_entry(
@@ -79,8 +90,10 @@ class NuveDisplayBacklight(NuveEntity, LightEntity):
             or not isinstance(hue, (int, float))
         ):
             return None
-        if shade_index < 5:
-            return (FIXED_SHADE_HUE, shade_index * 25.0)
+        if shade_index < FREE_COLOR_SHADE:
+            return (FIXED_SHADE_HUE, shade_index * FIXED_SHADE_STEP)
+        # Full-saturation color at exactly the fixed hue would render, and
+        # project, identically to white_100; async_turn_on keeps index 5 for it.
         return (float(hue) * 360.0, 100.0)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -111,11 +124,33 @@ class NuveDisplayBacklight(NuveEntity, LightEntity):
                 or not 0 <= float(saturation) <= 100
             ):
                 self._raise_invalid_value()
-            if saturation >= 87.5:
-                changes.update({"hue": (float(hue) % 360.0) / 360.0, "shadeIndex": 5})
-            else:
-                changes["shadeIndex"] = round(float(saturation) / 25.0)
+            changes.update(self._shade_changes(float(hue), float(saturation)))
         await self._run_control(self._runtime.async_request_settings_change({"backlight": changes}))
+
+    def _shade_changes(self, hue: float, saturation: float) -> dict[str, Any]:
+        """Map one HS request onto the six discrete firmware shades.
+
+        Saturation selects the nearest fixed step. At full saturation the hue
+        decides: the fixed hue is white_100 (index 4) and any other hue is the
+        free color (index 5). A free color already showing the fixed hue keeps
+        index 5, so capturing and restoring either state preserves its index.
+        """
+
+        step = round(saturation / FIXED_SHADE_STEP)
+        if step < FREE_COLOR_SHADE - 1:
+            return {"shadeIndex": step}
+        if _is_fixed_hue(hue):
+            current = self._backlight or {}
+            current_hue = current.get("hue")
+            keeps_free_color = (
+                current.get("shadeIndex") == FREE_COLOR_SHADE
+                and isinstance(current_hue, int | float)
+                and not isinstance(current_hue, bool)
+                and _is_fixed_hue(float(current_hue) * 360.0)
+            )
+            if not keeps_free_color:
+                return {"shadeIndex": FREE_COLOR_SHADE - 1}
+        return {"hue": (hue % 360.0) / 360.0, "shadeIndex": FREE_COLOR_SHADE}
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._run_control(

@@ -1,6 +1,7 @@
 {
   "domain": "nuve_local",
   "name": "Nuve Local",
+  "after_dependencies": ["weather"],
   "codeowners": ["@deftmartian"],
   "config_flow": true,
   "documentation": "https://github.com/deftmartian/nuve-local",
