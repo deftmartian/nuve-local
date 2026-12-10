@@ -26,7 +26,7 @@ source = ["custom_components/nuve_local"]
 
 [tool.coverage.report]
 # Floor, not target: raise it as coverage grows, never lower it to pass.
-fail_under = 85
+fail_under = 90
 show_missing = true
 skip_covered = true
 

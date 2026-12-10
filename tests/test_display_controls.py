@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import Coroutine
+from dataclasses import replace
 from datetime import UTC, datetime, time
 from typing import Any
 
@@ -15,6 +16,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from custom_components.nuve_local.errors import ControlNotReadyError, ControlStateChangedError
 from custom_components.nuve_local.light import FIXED_SHADE_HUE, NuveDisplayBacklight
 from custom_components.nuve_local.runtime import NuveRuntime
+from tests.ha_harness import record_runtime_requests
 from tests.helpers import (
     accept_settings_snapshot,
     night_time_entity,
@@ -253,6 +255,119 @@ def test_display_backlight_rejects_invalid_values(kwargs: dict[str, object]) -> 
         with pytest.raises(ServiceValidationError):
             await NuveDisplayBacklight(runtime).async_turn_on(**kwargs)
         await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_backlight_is_available_only_with_live_telemetry_and_a_backlight_baseline() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime_158()
+        light = NuveDisplayBacklight(runtime)
+        try:
+            assert light.available is True
+
+            snapshot = runtime.settings_snapshot
+            assert snapshot is not None
+            backlight = snapshot.pop("backlight")
+            assert light.available is False
+            snapshot["backlight"] = backlight
+            assert light.available is True
+
+            runtime.state = replace(runtime.state, available=False)
+            assert light.available is False
+        finally:
+            await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("backlight", "is_on", "brightness", "hs_color"),
+    [
+        (None, None, None, None),
+        ({"on": 1, "value": True, "shadeIndex": True, "hue": 0.0}, None, None, None),
+        ({"on": "true", "value": "0.2", "shadeIndex": 2.0, "hue": 0.0}, None, None, None),
+        ({"on": False, "value": 0.2, "shadeIndex": 5, "hue": True}, False, 51, None),
+        ({"on": True, "value": 1, "shadeIndex": 5, "hue": "0.5"}, True, 255, None),
+        ({"on": True, "value": 0, "shadeIndex": 2, "hue": 0.5}, True, 0, (FIXED_SHADE_HUE, 50.0)),
+        ({"on": True, "value": 0.2, "shadeIndex": 5, "hue": 0.5}, True, 51, (180.0, 100.0)),
+    ],
+)
+def test_backlight_state_ignores_mistyped_device_fields(
+    backlight: dict[str, Any] | None,
+    is_on: bool | None,
+    brightness: int | None,
+    hs_color: tuple[float, float] | None,
+) -> None:
+    runtime = NuveRuntime(serial="00-000-000000")
+    snapshot = settings_upload(runtime.serial)
+    if backlight is None:
+        del snapshot["backlight"]
+    else:
+        snapshot["backlight"] = backlight
+    runtime.settings_snapshot = snapshot
+    light = NuveDisplayBacklight(runtime)
+
+    assert light.is_on is is_on
+    assert light.brightness == brightness
+    assert light.hs_color == hs_color
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {ATTR_BRIGHTNESS: True},
+        {ATTR_BRIGHTNESS: "128"},
+        {ATTR_BRIGHTNESS: float("inf")},
+        {ATTR_HS_COLOR: None},
+        {ATTR_HS_COLOR: (120.0,)},
+        {ATTR_HS_COLOR: (120.0, 50.0, 0.0)},
+        {ATTR_HS_COLOR: (True, 50.0)},
+        {ATTR_HS_COLOR: ("120", 50.0)},
+        {ATTR_HS_COLOR: (120.0, False)},
+        {ATTR_HS_COLOR: (120.0, "50")},
+        {ATTR_HS_COLOR: (120.0, float("inf"))},
+        {ATTR_HS_COLOR: (360.5, 50.0)},
+        {ATTR_HS_COLOR: (120.0, -0.5)},
+    ],
+)
+def test_backlight_rejects_mistyped_or_misshapen_requests_before_the_runtime(
+    kwargs: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime_158()
+        requests = record_runtime_requests(monkeypatch, runtime)
+        try:
+            with pytest.raises(ServiceValidationError) as err:
+                await NuveDisplayBacklight(runtime).async_turn_on(**kwargs)
+            assert err.value.translation_key == "invalid_display_option"
+            assert requests == []
+        finally:
+            await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_backlight_accepts_the_inclusive_ends_of_each_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime_158()
+        requests = record_runtime_requests(monkeypatch, runtime)
+        light = NuveDisplayBacklight(runtime)
+        try:
+            await light.async_turn_on(**{ATTR_BRIGHTNESS: 0})
+            await light.async_turn_on(**{ATTR_BRIGHTNESS: 255})
+            await light.async_turn_on(**{ATTR_HS_COLOR: [0.0, 0.0]})
+            await light.async_turn_on(**{ATTR_HS_COLOR: (360.0, 100.0)})
+            assert requests == [
+                ("settings", {"backlight": {"on": True, "value": 0.0}}),
+                ("settings", {"backlight": {"on": True, "value": 1.0}}),
+                ("settings", {"backlight": {"on": True, "shadeIndex": 0}}),
+                ("settings", {"backlight": {"on": True, "hue": 0.0, "shadeIndex": 5}}),
+            ]
+        finally:
+            await runtime.async_shutdown()
 
     asyncio.run(scenario())
 

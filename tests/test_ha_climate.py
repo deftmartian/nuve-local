@@ -303,6 +303,85 @@ def test_metric_fahrenheit_thermostat_uses_the_device_fahrenheit_grid(
     asyncio.run(scenario())
 
 
+def test_metric_fahrenheit_thermostat_steps_and_ranges_auto_on_the_device_grid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        hass, runtime, _ = await _climate(tmp_path, METRIC_SYSTEM, mode_id=AUTO, temperature_unit=1)
+        requests = record_runtime_requests(monkeypatch, runtime)
+        try:
+            state = hass.states.get(ENTITY_ID)
+            assert state is not None and state.state == HVACMode.HEAT_COOL
+            # One whole-Fahrenheit device stop, shown in Celsius.
+            assert state.attributes[ATTR_TARGET_TEMP_STEP] == 0.56
+            assert state.attributes[ATTR_MIN_TEMP] == 4.4  # 40 F, first stop >= 4 C
+            assert state.attributes[ATTR_MAX_TEMP] == 31.7  # 89 F, last stop <= 32 C
+            assert state.attributes[ATTR_TARGET_TEMP_LOW] == 19.0
+            assert state.attributes[ATTR_TARGET_TEMP_HIGH] == 23.0
+            assert state.attributes[ATTR_TEMPERATURE] is None
+
+            # One 0.56 press from the displayed low lands on the next device stop;
+            # the untouched high keeps its exact device value.
+            await _set_temperature(
+                hass, **{ATTR_TARGET_TEMP_LOW: 19.56, ATTR_TARGET_TEMP_HIGH: 23.0}
+            )
+            # Arbitrary Celsius input snaps to the nearest in-range Fahrenheit stop.
+            await _set_temperature(
+                hass, **{ATTR_TARGET_TEMP_LOW: 20.3, ATTR_TARGET_TEMP_HIGH: 23.0}
+            )
+            # The displayed range ends are themselves valid device stops.
+            await _set_temperature(hass, **{ATTR_TARGET_TEMP_LOW: 4.4, ATTR_TARGET_TEMP_HIGH: 31.7})
+            assert requests == [
+                ("auto", {"auto_temp_low": _f_to_c(67)}),  # 19.56 C is 67.2 F
+                ("auto", {"auto_temp_low": _f_to_c(69)}),  # 20.3 C is 68.5 F
+                ("auto", {"auto_temp_low": _f_to_c(40), "auto_temp_high": _f_to_c(89)}),
+            ]
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_displayed_auto_range_is_not_a_silent_success_while_control_is_blocked(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        hass, runtime, _ = await _climate(tmp_path, METRIC_SYSTEM, mode_id=AUTO)
+        displayed = {ATTR_TARGET_TEMP_LOW: 19, ATTR_TARGET_TEMP_HIGH: 23}
+        try:
+            # Ready: re-submitting both displayed bounds is a quiet no-op.
+            await _set_temperature(hass, **displayed)
+            assert runtime.command_status == "idle"
+
+            call = asyncio.create_task(
+                _set_temperature(hass, **{ATTR_TARGET_TEMP_LOW: 20, ATTR_TARGET_TEMP_HIGH: 23})
+            )
+            await _until(lambda: runtime.command_status == "queued")
+            # Nothing to send, but the in-flight Auto request must still surface.
+            with pytest.raises(ServiceValidationError) as err:
+                await _set_temperature(hass, **displayed)
+            assert err.value.translation_key == "control_busy"
+            runtime._complete_pending("not_ready")
+            with pytest.raises(ServiceValidationError):
+                await call
+
+            runtime.state = replace(runtime.state, schedule_type=2)
+            with pytest.raises(ServiceValidationError) as err:
+                await _set_temperature(hass, **displayed)
+            assert err.value.translation_key == "control_not_ready"
+
+            runtime.state = replace(runtime.state, schedule_type=9)
+            runtime.control_enabled = False
+            with pytest.raises(ServiceValidationError) as err:
+                await _set_temperature(hass, **displayed)
+            assert err.value.translation_key == "control_disabled"
+            assert runtime.command_status == "idle"
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
 def test_displayed_value_is_not_a_silent_success_while_control_is_blocked(
     tmp_path: Path,
 ) -> None:

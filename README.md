@@ -29,7 +29,8 @@ Home Assistant Repairs without a Nuve account or cloud service.
 | Air | Humidity, target humidity, firmware IAQ level, and atmospheric pressure |
 | HVAC | Equipment type, active stages, schedule/hold state, status LED, and last contact |
 | Display | Backlight color and brightness, brightness mode, night mode, time format, and proximity wake |
-| Health | Repairs for unsupported firmware, stale data, storage faults, uncertain commands, and schedule conflicts |
+| Health | Repairs for unsupported firmware, stale data, storage faults, post-recovery resynchronization, uncertain commands, and schedule conflicts |
+| Alerts | Last device alert and last thermostat startup, with `nuve_local_device_alert` and `nuve_local_thermostat_startup` events for automations |
 | Diagnostics | Firmware, controller temperature, Wi-Fi strength, and read-only installer settings; disabled by default |
 
 Commands are not optimistic: Home Assistant waits for newer thermostat data before

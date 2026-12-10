@@ -406,8 +406,9 @@ and failure behavior is kept in private research notes.
 The endpoint inventory follows the same boundary. Ordinary sync, live telemetry,
 weather, and contractor display paths are implemented narrowly. Server-owned
 schedules and screen lock remain unsupported without complete baselines.
-Installation, address/customer, performance-test, private identity/message/alert,
-forget, recovery, external-service, and warranty paths are not exposed. Recognizing
+Installation, address/customer, performance-test, private identity/message,
+forget, recovery, external-service, and warranty paths are not exposed; device alert
+pushes and startup recovery reports are only acknowledged locally. Recognizing
 an endpoint string is not enough to support its workflow. Their application-side
 persistence and retry contracts are documented in
 private research notes; being understood does not make them

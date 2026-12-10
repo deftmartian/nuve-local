@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import re
+import subprocess
 import tomllib
 from pathlib import Path
+from types import ModuleType
+
+import pytest
 
 ROOT = Path(__file__).parents[1]
 
@@ -24,6 +29,74 @@ def test_release_versions_are_consistent() -> None:
 def _home_assistant_pin() -> str:
     dev = tomllib.loads((ROOT / "pyproject.toml").read_text())["dependency-groups"]["dev"]
     return next(spec.split("==", 1)[1] for spec in dev if spec.startswith("homeassistant=="))
+
+
+def _load_build_release() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "nuve_build_release", ROOT / "scripts" / "build_release.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_release_build_refuses_uncommitted_component_changes(tmp_path: Path) -> None:
+    build_release = _load_build_release()
+    git = [
+        "git",
+        "-c",
+        "user.name=Release Test",
+        "-c",
+        "user.email=release-test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]
+
+    def run(*args: str) -> None:
+        subprocess.run([*git, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    component = tmp_path / build_release.COMPONENT
+    component.mkdir(parents=True)
+    module = component / "__init__.py"
+    module.write_text('"""Committed."""\n')
+    (tmp_path / "README.md").write_text("outside the component\n")
+    run("init", "-q")
+    run("add", ".")
+    run("commit", "-q", "-m", "initial")
+
+    assert build_release.component_is_clean(tmp_path) is True
+    build_release.require_clean_component(allow_dirty=False, root=tmp_path)
+
+    # Changes outside the component never block a build.
+    (tmp_path / "README.md").write_text("edited\n")
+    assert build_release.component_is_clean(tmp_path) is True
+
+    # An unstaged edit to a tracked component file blocks it...
+    module.write_text('"""Edited."""\n')
+    assert build_release.component_is_clean(tmp_path) is False
+    with pytest.raises(SystemExit, match="--allow-dirty"):
+        build_release.require_clean_component(allow_dirty=False, root=tmp_path)
+    # ...unless explicitly allowed.
+    build_release.require_clean_component(allow_dirty=True, root=tmp_path)
+
+    # A staged edit blocks it as well.
+    run("add", str(module.relative_to(tmp_path)))
+    assert build_release.component_is_clean(tmp_path) is False
+    run("commit", "-q", "-m", "edit")
+    assert build_release.component_is_clean(tmp_path) is True
+
+    assert build_release.parse_args([]).allow_dirty is False
+    assert build_release.parse_args(["--allow-dirty"]).allow_dirty is True
+
+    # A repository git cannot compare (no HEAD yet) fails closed instead of building.
+    unborn = tmp_path / "unborn"
+    unborn.mkdir()
+    subprocess.run([*git, "init", "-q"], cwd=unborn, check=True, capture_output=True)
+    with pytest.raises(SystemExit, match="could not compare"):
+        build_release.component_is_clean(unborn)
 
 
 def test_home_assistant_minimum_is_consistent() -> None:

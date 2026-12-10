@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import struct
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import custom_components.nuve_local.server as server_module
@@ -29,6 +32,9 @@ from custom_components.nuve_local.const import (
     CONF_TRUSTED_PROXY_IP,
     DEPLOYMENT_PROFILE_DIRECT_TLS,
     DEPLOYMENT_PROFILE_REVERSE_PROXY,
+    MAX_ALERT_TYPE_LENGTH,
+    MAX_ALERTS_PER_PUSH,
+    MAX_REQUEST_SIZE,
     MAX_UNKNOWN_ENDPOINT_KEYS,
     UNKNOWN_ENDPOINT_OVERFLOW_PATH,
 )
@@ -132,9 +138,20 @@ class FakeConfig:
 
 
 @dataclass
+class FakeBus:
+    """Record fired Home Assistant bus events."""
+
+    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    def async_fire(self, event_type: str, event_data: dict[str, Any] | None = None) -> None:
+        self.events.append((event_type, dict(event_data or {})))
+
+
+@dataclass
 class FakeHass:
     config_entries: FakeConfigEntries = field(default_factory=FakeConfigEntries)
     config: FakeConfig = field(default_factory=FakeConfig)
+    bus: FakeBus = field(default_factory=FakeBus)
     executor_jobs: int = 0
 
     async def async_add_executor_job(self, target: Any, *args: Any) -> Any:
@@ -670,11 +687,12 @@ def test_monitor_event_upload_is_validated_and_discarded() -> None:
     asyncio.run(scenario())
 
 
-def test_recovery_image_report_acknowledges_any_json_object_and_discards_it(
+def test_recovery_image_report_acknowledges_any_body_and_discards_it(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def scenario() -> None:
         server, runtime, entry = _server()
+        hass = cast(FakeHass, server._hass)
         caplog.set_level(logging.DEBUG, logger="custom_components.nuve_local.server")
         payload = {
             "files": [
@@ -692,22 +710,30 @@ def test_recovery_image_report_acknowledges_any_json_object_and_discards_it(
                 json=payload,
             )
             assert missing_sn.status == 404
-
-            not_an_object = await client.post(
+            no_token = await client.post(
                 f"/api/device/recovery-image?sn={SERIAL}",
-                headers=HEADERS,
-                json=payload["files"],
+                headers={"Host": "devapi.nuvehvac.com"},
+                data=b"\x00corrupt",
             )
-            assert not_an_object.status == 400
+            assert no_token.status == 401
             assert CONF_TOKEN_SHA256 not in entry.data
+            assert runtime.startup_report_count == 0
+            assert hass.bus.events == []
 
-            # An unexpected object shape is still acknowledged: rejecting it
-            # would restart the firmware's uncapped 10 s retry loop.
-            for unexpected in ({"unexpected": True}, {"files": "boot.gz"}, {}):
+            # A corrupt /mnt/recovery/filesInfo.json is sent as-is. Rejecting any
+            # body would restart the firmware's uncapped 10 s retry loop.
+            bodies: list[bytes] = [
+                b"\x00\xff{corrupt recovery\nfile",
+                b"",
+                b"[1, 2]",
+                b'{"files": "boot.gz"}',
+                json.dumps(payload).encode(),
+            ]
+            for body in bodies:
                 acknowledged = await client.post(
                     f"/api/device/recovery-image?sn={SERIAL}",
-                    headers=HEADERS,
-                    json=unexpected,
+                    headers={**HEADERS, "Content-Type": "application/json"},
+                    data=body,
                 )
                 assert acknowledged.status == 200
                 assert await acknowledged.json() == {
@@ -716,23 +742,23 @@ def test_recovery_image_report_acknowledges_any_json_object_and_discards_it(
                     "data": {},
                 }
             assert CONF_TOKEN_SHA256 in entry.data
-
-            accepted = await client.post(
-                f"/api/device/recovery-image?sn={SERIAL}",
-                headers=HEADERS,
-                json=payload,
-            )
-            assert accepted.status == 200
-            assert await accepted.json() == {
-                "success": True,
-                "status": "ok",
-                "data": {},
-            }
-            assert CONF_TOKEN_SHA256 in entry.data
             assert runtime.has_settings_baseline is False
             assert runtime.state.records_received == 0
             assert runtime.state.current_temperature is None
-            assert runtime.endpoint_counts["POST /api/device/recovery-image"] == 6
+            assert runtime.endpoint_counts["POST /api/device/recovery-image"] == 7
+            assert runtime.startup_report_count == len(bodies)
+            assert runtime.last_startup_report_at is not None
+            events = hass.bus.events
+            assert [kind for kind, _ in events] == ["nuve_local_thermostat_startup"] * len(bodies)
+            assert [data["count"] for _, data in events] == list(range(1, len(bodies) + 1))
+            assert set(events[-1][1]) == {"entry_id", "received_at", "count"}
+            assert events[-1][1]["entry_id"] == entry.entry_id
+            assert datetime.fromisoformat(events[-1][1]["received_at"]) == (
+                runtime.last_startup_report_at
+            )
+            assert SERIAL not in repr(events)
+            assert TOKEN not in repr(events)
+            assert "boot.gz" not in repr(events)
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -744,11 +770,30 @@ def test_recovery_image_report_acknowledges_any_json_object_and_discards_it(
     matching = [
         record for record in server_records if "recovery-image report" in record.getMessage()
     ]
-    assert len(matching) == 4
+    assert len(matching) == 5
     assert all(record.levelno == logging.DEBUG for record in matching)
     assert "boot.gz" not in caplog.text
     assert "deadbeef" not in caplog.text
     assert "10800310" not in caplog.text
+    assert "corrupt" not in caplog.text
+
+
+def test_recovery_image_rejects_an_oversized_body_without_recording_it() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        async with TestClient(TestServer(server._create_app())) as client:
+            oversized = await client.post(
+                f"/api/device/recovery-image?sn={SERIAL}",
+                headers=HEADERS,
+                data=b"x" * (MAX_REQUEST_SIZE + 1),
+            )
+            assert oversized.status == 413
+        assert runtime.startup_report_count == 0
+        assert cast(FakeHass, server._hass).bus.events == []
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
 
 
 def test_forwarded_source_is_trusted_only_from_one_exact_proxy() -> None:
@@ -1749,16 +1794,198 @@ def test_only_get_root_bypasses_the_serial_and_token_gates() -> None:
     asyncio.run(scenario())
 
 
-def test_sync_alerts_remains_fail_closed() -> None:
+FIRMWARE_158_ALERT_TYPES = (
+    "temp_high",
+    "temp_low",
+    "tvoc_high",
+    "etoh_high",
+    "air_quality_malfunction",
+    "humidity_high",
+    "humidity_low",
+    "pressure_high",
+    "fan_malfunction",
+    "wiring_not_connected",
+    "temperature_not_reach",
+    "temperature_humidity_malfunction",
+    "light_High",
+    "light_Low",
+    "efficiency_issue",
+    "no_data_received",
+    "air_quality",
+    "too_long_aux",
+    "Unknown",
+)
+
+
+def _alert_reply_id(reply: dict[str, Any]) -> int:
+    """Return the alert ID after checking the exact RestApi success shape."""
+
+    assert set(reply) == {"success", "status", "data"}  # never an "errors" member
+    assert reply["success"] is True and reply["status"] == "ok"
+    data = reply["data"]
+    assert isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict)
+    assert set(data[0]) == {"alert_id"}
+    alert_id = data[0]["alert_id"]
+    assert type(alert_id) is int and 1 <= alert_id <= 2**31 - 1
+    return alert_id
+
+
+def test_sync_alerts_pairs_and_acknowledges_with_the_exact_restapi_reply(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     async def scenario() -> None:
         server, runtime, entry = _server()
-        _paired(server, runtime, entry)
+        hass = cast(FakeHass, server._hass)
+        caplog.set_level(logging.DEBUG, logger="custom_components.nuve_local.server")
         async with TestClient(TestServer(server._create_app())) as client:
-            alerts = await client.post(f"/api/sync/alerts?sn={SERIAL}", headers=HEADERS, json={})
-            assert alerts.status == 404
+            # The firmware route has no ?sn= query; the body carries the serial.
+            first = await client.post(
+                "/api/sync/alerts",
+                headers=HEADERS,
+                json={"alerts": [{"type": "temp_high"}], "sn": SERIAL},
+            )
+            assert first.status == 200
+            first_id = _alert_reply_id(await first.json())
+            assert CONF_TOKEN_SHA256 in entry.data
+            assert runtime.paired is True
+            assert runtime.last_alert_type == "temp_high"
+            assert runtime.last_alert_types == ("temp_high",)
+            assert runtime.last_alert_id == first_id
+            assert runtime.alert_count == 1
+            assert runtime.last_alert_at is not None
+
+            # A matching query serial is accepted, and every 1.5.8 type plus an
+            # unknown future one is acknowledged with a strictly larger ID.
+            previous = first_id
+            for alert_type in (*FIRMWARE_158_ALERT_TYPES, "some future alert"):
+                reply = await client.post(
+                    f"/api/sync/alerts?sn={SERIAL}",
+                    headers=HEADERS,
+                    json={"alerts": [{"type": alert_type, "extra": 1}], "sn": SERIAL},
+                )
+                assert reply.status == 200
+                alert_id = _alert_reply_id(await reply.json())
+                assert alert_id > previous
+                previous = alert_id
+            assert runtime.last_alert_type == "some future alert"
+            assert runtime.alert_count == len(FIRMWARE_158_ALERT_TYPES) + 2
+
+            several = await client.post(
+                "/api/sync/alerts",
+                headers=HEADERS,
+                json={"alerts": [{"type": "fan_malfunction"}, {"type": "temp_low"}], "sn": SERIAL},
+            )
+            assert several.status == 200
+            several_id = _alert_reply_id(await several.json())
+            assert runtime.last_alert_type == "fan_malfunction"
+            assert runtime.last_alert_types == ("fan_malfunction", "temp_low")
+
+        events = hass.bus.events
+        assert len(events) == runtime.alert_count
+        assert {kind for kind, _ in events} == {"nuve_local_device_alert"}
+        assert events[0][1]["alert_id"] == first_id
+        assert events[-1][1] == {
+            "entry_id": entry.entry_id,
+            "alert_type": "fan_malfunction",
+            "alert_types": ["fan_malfunction", "temp_low"],
+            "alert_id": several_id,
+            "received_at": events[-1][1]["received_at"],
+        }
+        assert datetime.fromisoformat(events[-1][1]["received_at"]) == runtime.last_alert_at
+        assert SERIAL not in repr(events)
+        assert TOKEN not in repr(events)
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
+    assert SERIAL not in caplog.text
+    assert TOKEN not in caplog.text
+    assert "temp_high" not in caplog.text
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_sync_alerts_rejects_malformed_or_foreign_pushes_without_pairing() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        hass = cast(FakeHass, server._hass)
+        good = {"type": "temp_high"}
+        malformed: list[Any] = [
+            [],
+            {"sn": SERIAL},
+            {"alerts": [], "sn": SERIAL},
+            {"alerts": {"type": "temp_high"}, "sn": SERIAL},
+            {"alerts": ["temp_high"], "sn": SERIAL},
+            {"alerts": [{}], "sn": SERIAL},
+            {"alerts": [{"type": ""}], "sn": SERIAL},
+            {"alerts": [{"type": 7}], "sn": SERIAL},
+            {"alerts": [{"type": None}], "sn": SERIAL},
+            {"alerts": [{"type": "x" * (MAX_ALERT_TYPE_LENGTH + 1)}], "sn": SERIAL},
+            {"alerts": [{"type": "temp\nhigh"}], "sn": SERIAL},
+            {"alerts": [{"type": "temp\x00high"}], "sn": SERIAL},
+            {"alerts": [good, {"type": "\x1b[31m"}], "sn": SERIAL},
+            {"alerts": [good] * (MAX_ALERTS_PER_PUSH + 1), "sn": SERIAL},
+        ]
+        async with TestClient(TestServer(server._create_app())) as client:
+            invalid_json = await client.post(
+                "/api/sync/alerts",
+                headers={**HEADERS, "Content-Type": "application/json"},
+                data=b"{not json",
+            )
+            assert invalid_json.status == 400
+            for body in malformed:
+                rejected = await client.post("/api/sync/alerts", headers=HEADERS, json=body)
+                assert rejected.status == 400, body
+
+            foreign = [
+                ("/api/sync/alerts", {"alerts": [good]}),
+                ("/api/sync/alerts", {"alerts": [good], "sn": "11-111-111111"}),
+                ("/api/sync/alerts", {"alerts": [good], "sn": 0}),
+                ("/api/sync/alerts?sn=11-111-111111", {"alerts": [good], "sn": SERIAL}),
+            ]
+            for path, body in foreign:
+                rejected = await client.post(path, headers=HEADERS, json=body)
+                assert rejected.status == 404, (path, body)
+
+            # The largest valid push is still acknowledged.
+            largest = await client.post(
+                "/api/sync/alerts",
+                headers=HEADERS,
+                json={
+                    "alerts": [{"type": "x" * MAX_ALERT_TYPE_LENGTH}] * MAX_ALERTS_PER_PUSH,
+                    "sn": SERIAL,
+                },
+            )
+            assert largest.status == 200
+            assert runtime.alert_count == 1
+            assert CONF_TOKEN_SHA256 in entry.data
+        assert len(hass.bus.events) == 1
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    async def unpaired() -> None:
+        server, runtime, entry = _server()
+        async with TestClient(TestServer(server._create_app())) as client:
+            rejected = await client.post(
+                "/api/sync/alerts",
+                headers=HEADERS,
+                json={"alerts": [{"type": ""}], "sn": SERIAL},
+            )
+            assert rejected.status == 400
+            foreign = await client.post(
+                "/api/sync/alerts",
+                headers=HEADERS,
+                json={"alerts": [{"type": "temp_high"}], "sn": "11-111-111111"},
+            )
+            assert foreign.status == 404
+        # Garbage can neither pair an unpaired entry nor be recorded.
+        assert CONF_TOKEN_SHA256 not in entry.data
+        assert runtime.paired is False
+        assert runtime.alert_count == 0
+        assert runtime.last_alert_type is None
+        assert cast(FakeHass, server._hass).bus.events == []
+        await runtime.async_shutdown()
+
+    asyncio.run(unpaired())
 
 
 def test_handler_timeout_returns_service_unavailable(monkeypatch: Any) -> None:
@@ -2054,3 +2281,220 @@ def test_proxy_mode_rejects_direct_peers_and_direct_tls_ignores_stale_proxy() ->
         await direct_runtime.async_shutdown()
 
     asyncio.run(scenario())
+
+
+def test_only_the_direct_tls_profile_loads_a_listener_certificate() -> None:
+    async def scenario() -> None:
+        # Neither profile has certificate files configured: the reverse proxy
+        # terminates TLS, so its plain listener must start without them.
+        proxied, _, _ = _server(listen_port=0, deployment_profile=DEPLOYMENT_PROFILE_REVERSE_PROXY)
+        await proxied.async_start()
+        try:
+            assert proxied.is_running
+            assert proxied._certificate is None
+        finally:
+            await proxied.async_stop()
+
+        direct, direct_runtime, _ = _server(
+            listen_port=0, deployment_profile=DEPLOYMENT_PROFILE_DIRECT_TLS
+        )
+        with pytest.raises(ValueError, match="direct TLS requires"):
+            await direct.async_start()
+        assert not direct.is_running
+        await direct_runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+# America/Puerto_Rico is a constant UTC-4, so local 2026-08-09 spans
+# 04:00:00Z on the 9th up to (not including) 04:00:00Z on the 10th.
+_FORECAST_ZONE = ZoneInfo(TEST_TIME_ZONE)
+_FORECAST_NOW = datetime(2026, 8, 9, 16, 0, tzinfo=UTC)
+_LOCAL_MIDNIGHT = datetime(2026, 8, 9, 4, 0, tzinfo=UTC)
+
+
+def _forecast_row(*, dt: Any = None, temp: Any = None) -> dict[str, Any]:
+    return {
+        "dt": int(_FORECAST_NOW.timestamp()) if dt is None else dt,
+        "temp": {"day": 11.0, "min": 2.0, "max": 11.0} if temp is None else temp,
+    }
+
+
+def _today_bounds(forecast: Any, *, zone: ZoneInfo | None = _FORECAST_ZONE) -> Any:
+    return server_module._forecast_today_bounds(forecast, zone=zone, now=_FORECAST_NOW)
+
+
+@pytest.mark.parametrize(
+    "dt",
+    [
+        int(_LOCAL_MIDNIGHT.timestamp()),
+        int((_LOCAL_MIDNIGHT + timedelta(days=1, seconds=-1)).timestamp()),
+    ],
+    ids=["first-local-second", "last-local-second"],
+)
+def test_forecast_bounds_accept_a_first_row_dated_local_today(dt: int) -> None:
+    bounds = _today_bounds({"list": [_forecast_row(dt=dt, temp={"min": 2, "max": 11})]})
+
+    assert bounds == (2.0, 11.0)
+    assert all(type(value) is float for value in bounds)
+
+
+@pytest.mark.parametrize(
+    "dt",
+    [
+        int((_LOCAL_MIDNIGHT - timedelta(seconds=1)).timestamp()),
+        int((_LOCAL_MIDNIGHT + timedelta(days=1)).timestamp()),
+    ],
+    ids=["local-yesterday", "local-tomorrow"],
+)
+def test_forecast_bounds_ignore_a_first_row_not_dated_local_today(dt: int) -> None:
+    assert _today_bounds({"list": [_forecast_row(dt=dt)]}) is None
+
+
+def test_forecast_bounds_need_a_local_zone() -> None:
+    assert _today_bounds({"list": [_forecast_row()]}, zone=None) is None
+
+
+@pytest.mark.parametrize(
+    "forecast",
+    [
+        None,
+        [_forecast_row()],
+        {"list": []},
+        {"list": "not rows"},
+        {"list": ["not a row"]},
+        {"list": [_forecast_row(temp=[2.0, 11.0])]},
+        {"list": [_forecast_row(dt=True)]},
+        {"list": [_forecast_row(dt=float("nan"))]},
+        {"list": [_forecast_row(dt=1e20)]},
+    ],
+    ids=[
+        "not-an-object",
+        "bare-list",
+        "empty-list",
+        "list-not-a-list",
+        "row-not-an-object",
+        "temp-not-an-object",
+        "boolean-timestamp",
+        "nan-timestamp",
+        "overflowing-timestamp",
+    ],
+)
+def test_forecast_bounds_reject_malformed_forecasts(forecast: Any) -> None:
+    assert _today_bounds(forecast) is None
+
+
+@pytest.mark.parametrize(
+    ("low", "high"),
+    [
+        (float("nan"), 11.0),
+        (2.0, float("inf")),
+        (True, 11.0),
+        (2.0, False),
+        ("2", 11.0),
+        (2.0, None),
+    ],
+    ids=["nan-low", "infinite-high", "boolean-low", "boolean-high", "text-low", "missing-high"],
+)
+def test_forecast_bounds_require_both_finite_numeric_bounds(low: Any, high: Any) -> None:
+    row = _forecast_row(temp={"min": low, "max": high})
+
+    assert _today_bounds({"list": [row]}) is None
+
+
+@pytest.mark.parametrize(("status", "pairs"), [(399, True), (400, False)])
+def test_only_a_sub_400_reply_pairs_the_presented_token(
+    monkeypatch: pytest.MonkeyPatch, status: int, pairs: bool
+) -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+
+        async def reply(request: web.Request) -> web.Response:
+            return web.json_response({"success": status < 400}, status=status)
+
+        # No current route returns (rather than raises) a client error, so a
+        # stand-in route pins the boundary for any future one: it must not
+        # teach the listener the presented token.
+        monkeypatch.setattr(server, "_monitor_report", reply)
+        async with TestClient(TestServer(server._create_app())) as client:
+            response = await client.post(f"/api/monitor/report?sn={SERIAL}", headers=HEADERS)
+            assert response.status == status
+
+        assert (CONF_TOKEN_SHA256 in entry.data) is pairs
+        assert runtime.paired is pairs
+        assert (CONF_PAIRING_DEADLINE in server._config) is not pairs
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("info_ready", "logo"),
+    [(True, None), (False, b"synthetic validated png bytes")],
+    ids=["ready-without-logo", "logo-without-ready"],
+)
+def test_contractor_logo_needs_both_readiness_and_validated_bytes(
+    info_ready: bool, logo: bytes | None
+) -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server(contractor_logo_bytes=logo)
+        runtime.contractor_info_ready = info_ready
+        _paired(server, runtime, entry)
+        signature = contractor_logo_signature(
+            token_fingerprint=entry.data[CONF_TOKEN_SHA256], serial=SERIAL
+        )
+        async with TestClient(TestServer(server._create_app())) as client:
+            image = await client.get(
+                f"/api/contractor-logo?sn={SERIAL}&sig={signature}",
+                headers={"Host": "devapi.nuvehvac.com"},
+            )
+            assert image.status == 404
+            assert await image.text() == "contractor logo is not configured"
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("country", ["", None])
+def test_weather_current_omits_an_unknown_country(country: str | None) -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        runtime.async_set_outdoor_temperature(7.25, "Back garden", observed_at=datetime.now(UTC))
+        cast(Any, server._hass.config).country = country
+
+        async with TestClient(TestServer(server._create_app())) as client:
+            response = await client.get(
+                f"/api/weather-current?sn={SERIAL}&units=metric", headers=HEADERS
+            )
+            assert response.status == 200
+            data = (await response.json())["data"]
+        assert "sys" not in data
+        assert data["main"]["temp"] == 7.25
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["/api/sync/perftest/schedule", "/api/sync/client"])
+def test_quiet_unsupported_endpoints_are_get_only(
+    caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        caplog.set_level(logging.DEBUG, logger="custom_components.nuve_local.server")
+        async with TestClient(TestServer(server._create_app())) as client:
+            response = await client.post(f"{path}?sn={SERIAL}", headers=HEADERS, json={})
+            assert response.status == 404
+            assert await response.json() == {"success": False, "status": "unsupported"}
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+    server_records = [
+        record for record in caplog.records if record.name == "custom_components.nuve_local.server"
+    ]
+    assert [(record.levelno, record.getMessage()) for record in server_records] == [
+        (logging.WARNING, f"Nuve thermostat requested unsupported endpoint POST {path}")
+    ]

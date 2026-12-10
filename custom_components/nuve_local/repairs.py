@@ -21,6 +21,7 @@ PERSISTENCE_ISSUE = "persistence_problem"
 UNCERTAIN_ISSUE = "uncertain_command_outcome"
 SCHEDULE_ISSUE = "schedule_authority_block"
 OUTDOOR_ISSUE = "outdoor_data_stale"
+RECOVERY_ISSUE = "recovery_resync_required"
 
 ISSUE_KINDS = frozenset(
     {
@@ -31,9 +32,14 @@ ISSUE_KINDS = frozenset(
         UNCERTAIN_ISSUE,
         SCHEDULE_ISSUE,
         OUTDOOR_ISSUE,
+        RECOVERY_ISSUE,
     }
 )
-GRACED_ISSUES = frozenset({BASELINE_ISSUE, MONITOR_ISSUE, SCHEDULE_ISSUE, OUTDOOR_ISSUE})
+# A recovery resync normally clears within one reset/wake poll cycle; only a
+# resync still outstanding after the grace period is worth a Repairs issue.
+GRACED_ISSUES = frozenset(
+    {BASELINE_ISSUE, MONITOR_ISSUE, SCHEDULE_ISSUE, OUTDOOR_ISSUE, RECOVERY_ISSUE}
+)
 
 
 ISSUE_SEVERITIES = {
@@ -44,6 +50,7 @@ ISSUE_SEVERITIES = {
     UNCERTAIN_ISSUE: ir.IssueSeverity.ERROR,
     SCHEDULE_ISSUE: ir.IssueSeverity.WARNING,
     OUTDOOR_ISSUE: ir.IssueSeverity.WARNING,
+    RECOVERY_ISSUE: ir.IssueSeverity.WARNING,
 }
 
 
@@ -80,6 +87,11 @@ def repair_conditions(runtime: NuveRuntime) -> frozenset[str]:
 
     if not runtime.control_enabled:
         return frozenset(issues)
+
+    # Baselines were resealed from the previous-good copy; control stays closed
+    # until a complete Settings upload and a full monitor snapshot both arrive.
+    if runtime.recovery_resync_required:
+        issues.add(RECOVERY_ISSUE)
 
     if canonical_reason in {
         "not_paired",

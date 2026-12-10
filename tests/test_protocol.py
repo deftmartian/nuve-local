@@ -15,6 +15,7 @@ from custom_components.nuve_local.protocol import (
     parse_current_sensors_upload,
     parse_current_stages_upload,
     parse_device_settings_upload,
+    parse_revision,
     parse_settings_upload,
     render_auto_mode_bootstrap_response,
     render_auto_mode_response,
@@ -376,3 +377,174 @@ def test_device_settings_ack_carries_revision_for_either_firmware_reader() -> No
         "setting": {"last_update": revision},
     }
     assert render_revision_ack(revision) == {"last_update": revision}
+
+
+def _auto_upload(**changes: object) -> dict[str, object]:
+    return {
+        "auto_temp_low": 19.0,
+        "auto_temp_high": 23.0,
+        "is_active": True,
+        "mode": "auto",
+        **changes,
+    }
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_booleans_are_not_accepted_as_json_numbers(flag: bool) -> None:
+    humidity = settings_upload()
+    humidity["humidity"] = flag
+    with pytest.raises(NuveProtocolError, match="humidity must be numeric"):
+        parse_settings_upload(humidity, serial=SERIAL)
+
+    hue = settings_upload()
+    hue["backlight"]["hue"] = flag
+    with pytest.raises(NuveProtocolError, match=r"backlight\.hue must be numeric"):
+        parse_settings_upload(hue, serial=SERIAL)
+
+    with pytest.raises(NuveProtocolError, match="current_humidity must be numeric"):
+        parse_current_sensors_upload({"current_humidity": flag, "current_temp": 21, "co2_id": 1})
+
+
+def _nested_to_depth(depth: int) -> object:
+    """Return a value whose innermost scalar sits ``depth`` levels below the root object."""
+
+    value: object = 0
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+def test_json_nesting_is_accepted_to_depth_twenty_and_rejected_at_twenty_one() -> None:
+    # The root object is depth 0, so each of its members is depth 1.
+    deepest_allowed = _auto_upload(extra=_nested_to_depth(20))
+    assert parse_auto_mode_upload(deepest_allowed, serial=SERIAL) == deepest_allowed
+
+    with pytest.raises(NuveProtocolError, match="nested too deeply"):
+        parse_auto_mode_upload(_auto_upload(extra=_nested_to_depth(21)), serial=SERIAL)
+
+
+_SENSOR = {"name": "Hall", "location": "Office", "type": "OnBoard", "uid": "sensor-1"}
+
+
+def test_sensor_entries_require_exactly_the_firmware_keys() -> None:
+    exact = settings_upload()
+    exact["sensors"] = [dict(_SENSOR)]
+    assert parse_settings_upload(exact, serial=SERIAL)["sensors"] == [_SENSOR]
+
+    for sensor in (
+        {key: value for key, value in _SENSOR.items() if key != "uid"},
+        {**_SENSOR, "battery": 90},
+    ):
+        upload = settings_upload()
+        upload["sensors"] = [sensor]
+        with pytest.raises(NuveProtocolError, match=r"sensors\[0\] has an unexpected shape"):
+            parse_settings_upload(upload, serial=SERIAL)
+
+
+def test_vacation_temperature_range_must_be_strictly_increasing() -> None:
+    equal = settings_upload()
+    equal["vacation"].update({"min_temp": 20.0, "max_temp": 20.0})
+    with pytest.raises(NuveProtocolError, match="vacation temperature range"):
+        parse_settings_upload(equal, serial=SERIAL)
+
+    increasing = settings_upload()
+    increasing["vacation"].update({"min_temp": 20.0, "max_temp": 20.5})
+    assert parse_settings_upload(increasing, serial=SERIAL)["vacation"]["max_temp"] == 20.5
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("key", ["mode", "workingPerHour"])
+def test_fan_fields_reject_booleans(key: str, flag: bool) -> None:
+    upload = settings_upload()
+    upload["fan"][key] = flag
+    with pytest.raises(NuveProtocolError, match=f"fan.{key} is invalid"):
+        parse_settings_upload(upload, serial=SERIAL)
+
+
+def test_auto_range_rejects_equal_bounds_and_accepts_a_half_degree_gap() -> None:
+    for low, high in ((21.0, 21.0), (21.5, 21.0)):
+        with pytest.raises(NuveProtocolError, match="below high temperature"):
+            parse_auto_mode_upload(
+                _auto_upload(auto_temp_low=low, auto_temp_high=high), serial=SERIAL
+            )
+        with pytest.raises(NuveProtocolError, match="below high temperature"):
+            parse_auto_mode_baseline({"auto_temp_low": low, "auto_temp_high": high})
+
+    narrow = _auto_upload(auto_temp_low=21.0, auto_temp_high=21.5)
+    assert parse_auto_mode_upload(narrow, serial=SERIAL) == narrow
+    assert parse_auto_mode_baseline(narrow) == {"auto_temp_low": 21.0, "auto_temp_high": 21.5}
+
+
+def test_auto_mode_upload_serial_is_optional_but_must_match_when_present() -> None:
+    matching = _auto_upload(sn=SERIAL)
+    assert parse_auto_mode_upload(matching, serial=SERIAL) == matching
+    assert parse_auto_mode_upload(_auto_upload(), serial=SERIAL) == _auto_upload()
+
+    with pytest.raises(NuveProtocolError, match="auto-mode upload serial does not match"):
+        parse_auto_mode_upload(_auto_upload(sn="00-000-000001"), serial=SERIAL)
+
+
+@pytest.mark.parametrize(
+    "mode", ["cooling", "heating", "auto", "vacation", "off", "emergency_heat"]
+)
+def test_auto_mode_upload_accepts_every_firmware_mode(mode: str) -> None:
+    assert parse_auto_mode_upload(_auto_upload(mode=mode), serial=SERIAL)["mode"] == mode
+
+
+@pytest.mark.parametrize("mode", ["dry", "Auto", "", 1, None, ["auto"], {"auto": True}])
+def test_auto_mode_upload_rejects_unknown_or_non_string_modes(mode: object) -> None:
+    with pytest.raises(NuveProtocolError, match="auto-mode mode is invalid"):
+        parse_auto_mode_upload(_auto_upload(mode=mode), serial=SERIAL)
+
+
+def _stages(**changes: object) -> dict[str, object]:
+    return {
+        "current_fan_status": 0,
+        "current_heating_stage": 0,
+        "current_cooling_stage": 0,
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("current_heating_stage", True),
+        ("current_heating_stage", False),
+        ("current_heating_stage", 4),
+        ("current_heating_stage", -1),
+        ("current_cooling_stage", True),
+        ("current_cooling_stage", False),
+        ("current_cooling_stage", 3),
+        ("current_cooling_stage", -1),
+    ],
+)
+def test_current_stages_reject_booleans_and_out_of_range_stages(key: str, value: object) -> None:
+    with pytest.raises(NuveProtocolError, match=f"{key} is invalid"):
+        parse_current_stages_upload(_stages(**{key: value}))
+
+
+def test_current_stages_accept_the_highest_firmware_stage() -> None:
+    body = _stages(current_heating_stage=3, current_cooling_stage=2)
+    assert parse_current_stages_upload(body) == body
+
+
+def test_revision_parser_accepts_the_exact_zero_padded_utc_form() -> None:
+    assert parse_revision("2026-08-09 03:45:01") == datetime(2026, 8, 9, 3, 45, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        20260809034501,
+        b"2026-08-09 03:45:01",
+        "2026-8-9 03:45:01",
+        "2026-08-09 3:45:01",
+        "2026-08-09T03:45:01",
+        "2026-02-30 00:00:00",
+    ],
+)
+def test_revision_parser_rejects_non_strings_and_non_canonical_forms(value: object) -> None:
+    with pytest.raises(NuveProtocolError, match="last_update is invalid"):
+        parse_revision(value)  # type: ignore[arg-type]

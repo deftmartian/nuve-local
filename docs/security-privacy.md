@@ -90,8 +90,10 @@ Static analysis and the isolated route emulators establish recurring patterns:
   missing arrays, permissive success, uncapped retry, or no idempotency token;
 - a performance-test schedule/result path can reach ordinary HVAC control even
   when its result POST fails; and
-- message, alert, recovery-information, and log-transfer paths disclose private
-  state without a recoverable local reason to expose them through Home Assistant.
+- message, recovery-information, and log-transfer paths disclose private state
+  without a recoverable local reason to expose them through Home Assistant (alert
+  pushes are acknowledged locally, keeping only their type names, and recovery
+  reports are discarded unread).
 
 Knowledge of a route therefore never places it on the local allowlist.
 
@@ -120,7 +122,7 @@ notes.
 
 ## Private data and disclosure paths
 
-The firmware processes more private state than the 39 exposed Home Assistant
+The firmware processes more private state than the exposed Home Assistant
 entities imply.
 
 | Data class | Examples retained or transmitted by the firmware | Local disposition |
@@ -130,8 +132,8 @@ entities imply.
 | Location/weather | ZIP, address, city/state/country IDs, timezone, weather/design temperatures | Installer/location routes unsupported; only configured finite/fresh weather projection |
 | Account/customer | email, name, phone, membership/enabled flags, job ID, installer/customer records | Unsupported and never exposed as entities or diagnostics |
 | Lock/security | four-character screen PIN, locked state, master-unlock path, SSH verifier/keys, transfer authentication material | Lock routes unsupported; no credential values retained in repo or diagnostics |
-| Messages/alerts | message body/rich text, timestamps, read state, device-alert types | Inbox/alert sink unsupported; event targets are schema-checked then discarded |
-| Recovery/update | filenames, sizes, checksums, selection state, application/updater journals | Startup recovery reports are acknowledged and discarded to stop 10 s retries; update commands remain unsupported; documentation omits private values |
+| Messages/alerts | message body/rich text, timestamps, read state, device-alert types | Inbox unsupported; event targets are schema-checked then discarded. Alert pushes are acknowledged locally and never forwarded: only the firmware alert type names, receipt time, a local alert ID, and a count are kept in memory and shown in the `last_alert` diagnostic sensor, diagnostics, and the `nuve_local_device_alert` bus event; the serial and request body are never logged, stored, or emitted |
+| Recovery/update | filenames, sizes, checksums, selection state, application/updater journals | Startup recovery reports (any body, including a corrupt file) are read, discarded unparsed and unlogged, and acknowledged to stop 10 s retries; only receipt time and a count are kept, shown in the `last_startup_report` sensor, diagnostics, and the `nuve_local_thermostat_startup` bus event; update commands remain unsupported; documentation omits private values |
 | Contractor/service | brand, phone, logo URL/image, technician-access URL, serial-bound external contact link | Only constrained configured metadata/logo projection is supported |
 
 Important disclosure paths are:
@@ -154,7 +156,7 @@ private corpus only and are never reproduced in documentation or tests.
 
 ## Nuve Local compensating controls
 
-Nuve Local implements 15 of the 38 direct firmware routes, with additional
+Nuve Local implements 17 of the 38 direct firmware routes, with additional
 narrowing inside several rows. Its listener:
 
 - makes no outbound network requests and has no cloud fallback;
@@ -181,10 +183,12 @@ narrowing inside several rows. Its listener:
 - durably journals control uncertainty before delivery and requires strictly
   post-delivery, field-owning evidence before success.
 
-The 15-route count does not mean 15 general-purpose capabilities. Design
-temperatures are an empty non-applying response, Wi-Fi-off is a report-only
-acknowledgement, events are discarded, and command reporting is limited to the
-allowlisted monitor-recovery command. Settings/Auto writes remain gated by supported
+The 17-route count does not mean 17 general-purpose capabilities. Design
+temperatures are an empty non-applying response, Wi-Fi-off and recovery-image
+reports are report-only acknowledgements whose recovery body is discarded,
+device alerts record only validated type names and a local positive ID, events
+are discarded, and command reporting is limited to the allowlisted
+monitor-recovery command. Settings/Auto writes remain gated by supported
 firmware identity, complete coherent baselines, schedule authority, revisions,
 fresh authenticated traffic, and later monitor confirmation.
 

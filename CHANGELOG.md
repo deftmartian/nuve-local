@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Acknowledge the thermostat's device alert pushes (`POST /api/sync/alerts`) with
+  the exact reply firmware 1.5.8 requires, so alerts are no longer retried every
+  6 seconds without limit. Any well-formed alert type is accepted, including ones
+  this release does not know. The latest alert appears in a new **Last alert**
+  diagnostic sensor (with alert ID, all types, time and count attributes), and
+  each alert fires a `nuve_local_device_alert` event for automations. Malformed
+  pushes, or pushes for another serial, are rejected and cannot pair the
+  integration.
+- Show when the thermostat last sent its recovery-image report (at application
+  startup or after a recovery-image download) in a new **Last startup report**
+  diagnostic sensor, and fire a `nuve_local_thermostat_startup` event for each one.
+- Raise a Repairs warning when local control stays blocked by a post-recovery
+  resynchronization, instead of only reporting it in entity attributes.
+- Report the latest alert, startup report and recovery-resync state in
+  diagnostics.
+
+### Changed
+
+- Acknowledge every authenticated startup recovery-image report, even when the
+  thermostat's copy of the file is corrupt and not JSON. Previously such a report
+  was rejected and retried every 10 seconds indefinitely.
+- Update entities at most once a minute when a healthy thermostat poll changes
+  nothing but the last-seen time. Reconnects and real state changes still update
+  immediately, and freshness checks still use the exact contact time.
+- The release build refuses to package uncommitted component changes unless
+  `--allow-dirty` is passed.
+
 ## 0.0.8 - 2026-12-10
 
 ### Fixed

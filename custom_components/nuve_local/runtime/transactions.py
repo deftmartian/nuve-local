@@ -25,10 +25,17 @@ class RuntimeTransactions(RuntimeReadiness):
         def _schedule_restored_bootstrap_expiry(self) -> None: ...
 
     def _notify_listeners(self) -> None:
+        # Every notification publishes the current last_seen and freshness, so
+        # it also restarts the last_seen-only throttle window.
+        self._published_last_seen = self.state.last_seen
+        self._published_freshness = self._freshness()
         self._trace_control_block_transition()
         for listener in tuple(self._listeners):
             listener()
         self._schedule_automatic_bootstrap_if_ready()
+
+    def _freshness(self) -> tuple[bool, bool]:
+        return (self.monitor_is_fresh, self.outdoor_is_fresh)
 
     def _trace_control_block_transition(self) -> None:
         if self._tracer.enabled:

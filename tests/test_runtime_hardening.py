@@ -709,6 +709,68 @@ def test_uncertain_setpoint_drives_a_fresh_full_monitor_instead_of_a_stale_echo(
     asyncio.run(scenario())
 
 
+def test_uncertain_auto_command_drives_the_reset_wake_resync_cycle() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=0.05, mode_id=NuveMode.AUTO)
+        delivered_at = datetime.now(UTC) - timedelta(seconds=40)
+        command = asyncio.create_task(
+            runtime.async_request_auto_mode_change({"auto_temp_low": 20.0})
+        )
+        await asyncio.sleep(0)
+        delivered = await runtime.async_get_auto_mode_response(requested_at=delivered_at)
+        assert delivered["auto_temp_low"] == 20.0
+        with pytest.raises(CommandOutcomeUncertainError):
+            await command
+        uncertain = runtime.uncertain_command
+        assert uncertain is not None and uncertain.kind == "auto"
+        assert uncertain.delivered_at == delivered_at
+
+        def supplies_no_bounds(response: dict[str, Any]) -> bool:
+            return response["auto_temp_low"] == {} and response["auto_temp_high"] == {}
+
+        # Inside the skew window the Settings poll stays the canonical echo and
+        # the chained Auto fetch succeeds without supplying (reverting) bounds.
+        inside = delivered_at + timedelta(seconds=10)
+        early = await runtime.async_get_settings_response(requested_at=inside)
+        assert "temp" in early
+        assert supplies_no_bounds(await runtime.async_get_auto_mode_response(requested_at=inside))
+
+        # Past it, Settings polls cycle the non-applying reset/wake pair, each
+        # wake with a fresh command_time, until a full monitor snapshot arrives.
+        wake_times: list[str] = []
+        for _ in range(2):
+            reset = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+            assert "temp" not in reset and "command" not in reset["setting"]
+            assert supplies_no_bounds(
+                await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
+            )
+            wake = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+            assert "temp" not in wake
+            assert wake["setting"]["command"] == "push_live_data"
+            wake_times.append(wake["setting"]["command_time"])
+            assert supplies_no_bounds(
+                await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
+            )
+        assert wake_times[1] > wake_times[0]
+        assert runtime.uncertain_command is not None
+        assert runtime.control_ready is False
+
+        # The resulting full snapshot resolves the uncertainty from device evidence.
+        await runtime.async_process_monitor_state(
+            _full_monitor(datetime.now(UTC), mode=NuveMode.AUTO, auto_temperature_low=20.0)
+        )
+        assert runtime.uncertain_command is None
+        canonical = await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
+        assert canonical["auto_temp_low"] == 20.0
+        assert canonical["auto_temp_high"] == 23.0
+        settings = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        assert "temp" in settings
+        assert runtime.control_ready is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_uncertain_fan_command_keeps_the_upload_provoking_echo() -> None:
     async def scenario() -> None:
         runtime = await ready_runtime()

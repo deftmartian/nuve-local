@@ -125,6 +125,18 @@ async def async_get_config_entry_diagnostics(
             "last_monitor_upload": (
                 runtime.last_monitor_upload.isoformat() if runtime.last_monitor_upload else None
             ),
+            "recovery_resync_required": runtime.recovery_resync_required,
+            # Alert types are firmware enum names; no serial or request body.
+            "last_alert_type": runtime.last_alert_type,
+            "last_alert_at": (runtime.last_alert_at.isoformat() if runtime.last_alert_at else None),
+            "last_alert_id": runtime.last_alert_id,
+            "alert_count": runtime.alert_count,
+            "last_startup_report_at": (
+                runtime.last_startup_report_at.isoformat()
+                if runtime.last_startup_report_at
+                else None
+            ),
+            "startup_report_count": runtime.startup_report_count,
             "current_temperature_source": runtime.current_temperature_source,
             "current_temperature_observed_at": (
                 runtime.current_temperature_observed_at.isoformat()

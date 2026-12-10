@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -87,6 +88,19 @@ class NuveSensorEntityDescription(SensorEntityDescription):
     # Pushed telemetry is available while the thermostat is live; canonical
     # settings diagnostics are available once their value is known.
     telemetry: bool = False
+    attributes_fn: Callable[[NuveRuntime], dict[str, Any]] | None = None
+
+
+def _last_alert_attributes(runtime: NuveRuntime) -> dict[str, Any]:
+    """Return the non-secret details of the latest acknowledged alert push."""
+
+    received_at = runtime.last_alert_at
+    return {
+        "alert_id": runtime.last_alert_id,
+        "alert_types": list(runtime.last_alert_types),
+        "received_at": received_at.isoformat() if received_at is not None else None,
+        "alert_count": runtime.alert_count,
+    }
 
 
 def _system_value(runtime: NuveRuntime, key: str) -> bool | float | int | str | None:
@@ -226,6 +240,22 @@ SENSORS: tuple[NuveSensorEntityDescription, ...] = (
         translation_key="last_seen",
         device_class=SensorDeviceClass.TIMESTAMP,
         value_fn=lambda runtime: runtime.state.last_seen,
+    ),
+    # Like last_seen, both stay available once a value exists: they matter most
+    # when the thermostat has just rebooted or raised an alert and gone quiet.
+    NuveSensorEntityDescription(
+        key="last_alert",
+        translation_key="last_alert",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda runtime: runtime.last_alert_type,
+        attributes_fn=_last_alert_attributes,
+    ),
+    NuveSensorEntityDescription(
+        key="last_startup_report",
+        translation_key="last_startup_report",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda runtime: runtime.last_startup_report_at,
     ),
     NuveSensorEntityDescription(
         telemetry=True,
@@ -495,3 +525,8 @@ class NuveSensor(NuveEntity, SensorEntity):
     @property
     def native_value(self) -> bool | float | int | str | datetime | None:
         return self.entity_description.value_fn(self._runtime)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        attributes_fn = self.entity_description.attributes_fn
+        return attributes_fn(self._runtime) if attributes_fn is not None else None

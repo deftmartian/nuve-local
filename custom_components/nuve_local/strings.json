@@ -265,6 +265,8 @@
       "auto_temperature_low": {"name": "Auto low temperature"},
       "auto_temperature_high": {"name": "Auto high temperature"},
       "last_seen": {"name": "Last seen"},
+      "last_alert": {"name": "Last alert"},
+      "last_startup_report": {"name": "Last startup report"},
       "cooling_stage": {"name": "Cooling stage"},
       "heating_stage": {"name": "Heating stage"},
       "system_type": {
@@ -349,6 +351,10 @@
     "schedule_authority_block": {
       "title": "A Nuve schedule blocks Settings writes",
       "description": "A schedule is active or its status is stale. Settings changes could erase it, so disable the schedule on the thermostat and wait for a fresh No Schedule update."
+    },
+    "recovery_resync_required": {
+      "title": "Nuve is resynchronizing after a storage recovery",
+      "description": "Home Assistant restored an earlier copy of the saved thermostat state, so local control stays blocked until the thermostat sends a complete Settings upload and a full monitor update. This normally finishes shortly after the thermostat reconnects. If it persists, check that the thermostat is online and reaching Home Assistant."
     },
     "outdoor_data_stale": {
       "title": "Nuve outdoor data is stale",

@@ -9,12 +9,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from homeassistant.core import ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.const import UnitOfTemperature
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.util import dt as dt_util
 
-from custom_components.nuve_local.const import OUTDOOR_MAX_AGE_SECONDS
+from custom_components.nuve_local.const import (
+    MAX_OUTDOOR_TEMPERATURE,
+    MIN_OUTDOOR_TEMPERATURE,
+    OUTDOOR_MAX_AGE_SECONDS,
+)
 from custom_components.nuve_local.runtime import NuveRuntime
-from custom_components.nuve_local.sources import ForecastRefresh, register_outdoor_updates
+from custom_components.nuve_local.sources import (
+    ForecastRefresh,
+    register_outdoor_updates,
+    validated_outdoor_temperature_c,
+)
 from tests.ha_harness import async_start_hass, async_stop_hass
 
 SENSOR = "sensor.outdoor"
@@ -72,7 +81,9 @@ class Harness:
 
 @pytest.fixture
 def harness(monkeypatch: pytest.MonkeyPatch) -> Any:
-    def build(*, sensor: FakeState | None, weather: FakeState | None) -> Harness:
+    def build(
+        *, sensor: FakeState | None, weather: FakeState | None, weather_configured: bool = False
+    ) -> Harness:
         hass = FakeHass()
         if sensor is not None:
             hass.states.states[SENSOR] = sensor
@@ -102,7 +113,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Any:
             hass,  # type: ignore[arg-type]
             runtime,
             outdoor_entity_id=SENSOR if sensor is not None else None,
-            weather_entity_id=WEATHER if weather is not None else None,
+            weather_entity_id=WEATHER if weather is not None or weather_configured else None,
         )
         assert len(unsubs) == 3
         [(recheck, interval)] = intervals
@@ -230,6 +241,198 @@ def test_stale_weather_as_the_only_source_keeps_its_own_conditions(harness: Any)
     assert h.runtime.outdoor_is_fresh is False
     assert h.runtime.outdoor_humidity_percent == 80.0
     assert h.runtime.outdoor_weather == {"icon": "04d", "description": "cloudy"}
+
+
+def test_a_configured_weather_entity_without_a_state_is_skipped(harness: Any) -> None:
+    h = harness(sensor=_sensor(4.0, FRESH), weather=None, weather_configured=True)
+
+    assert h.runtime.outdoor_source == "override_sensor"
+    assert h.runtime.outdoor_temperature_c == pytest.approx(4.0)
+    assert h.runtime.outdoor_is_fresh is True
+    # Nothing to borrow: the sensor keeps its own name and has no conditions.
+    assert h.runtime.outdoor_location_name == "Outdoor sensor"
+    assert h.runtime.outdoor_humidity_percent is None
+    assert h.runtime.outdoor_weather is None
+
+    alone = harness(sensor=None, weather=None, weather_configured=True)
+    assert alone.runtime.outdoor_temperature_c is None
+    assert alone.runtime.outdoor_is_fresh is False
+
+
+@pytest.mark.parametrize("unit", [None, "", 1])
+def test_outdoor_temperature_without_a_unit_string_is_rejected(unit: Any) -> None:
+    with pytest.raises(ValueError, match="missing its unit"):
+        validated_outdoor_temperature_c(10.0, unit)
+
+
+def test_outdoor_temperature_range_is_inclusive_and_finite() -> None:
+    celsius = UnitOfTemperature.CELSIUS
+    fahrenheit = UnitOfTemperature.FAHRENHEIT
+    for bound in (MIN_OUTDOOR_TEMPERATURE, MAX_OUTDOOR_TEMPERATURE):
+        assert validated_outdoor_temperature_c(bound, celsius) == bound
+    assert validated_outdoor_temperature_c(50.0, fahrenheit) == pytest.approx(10.0)
+    for value in (
+        MIN_OUTDOOR_TEMPERATURE - 0.01,
+        MAX_OUTDOOR_TEMPERATURE + 0.01,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ):
+        with pytest.raises(ValueError, match="outside the validated range"):
+            validated_outdoor_temperature_c(value, celsius)
+
+
+def _tomorrow_rows() -> list[dict[str, Any]]:
+    tomorrow = dt_util.now().date() + timedelta(days=1)
+    return [
+        {
+            "datetime": tomorrow.isoformat(),
+            "temperature": 18.0,
+            "templow": 9.0,
+            "condition": "sunny",
+        }
+    ]
+
+
+def _register_forecasts(
+    hass: HomeAssistant, calls: list[None], release: asyncio.Event | None = None
+) -> None:
+    async def get_forecasts(call: ServiceCall) -> ServiceResponse:
+        calls.append(None)
+        if release is not None:
+            await release.wait()
+        return {WEATHER: {"forecast": _tomorrow_rows()}}
+
+    hass.services.async_register(
+        "weather", "get_forecasts", get_forecasts, supports_response=SupportsResponse.ONLY
+    )
+
+
+async def _until(predicate: Any) -> None:
+    for _ in range(200):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition was not reached")
+
+
+def test_forecast_refresh_reports_a_missing_or_unusable_source_without_calling_it(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        hass = await async_start_hass(tmp_path)
+        calls: list[None] = []
+        _register_forecasts(hass, calls)
+        runtime = NuveRuntime(serial="00-000-000000")
+        refresh = ForecastRefresh(hass, runtime, weather_entity_id=WEATHER)
+        attributes = {"temperature_unit": "°C"}
+        try:
+            for unusable in (None, "unavailable", "unknown"):
+                hass.states.async_set(WEATHER, "cloudy", attributes)
+                await refresh.async_refresh()
+                assert runtime.forecast_status == "ok"
+                served = len(calls)
+
+                if unusable is None:
+                    hass.states.async_remove(WEATHER)
+                else:
+                    hass.states.async_set(WEATHER, unusable, attributes)
+                await refresh.async_refresh()
+                assert runtime.forecast_status == "source_unavailable", unusable
+                assert len(calls) == served, unusable
+            assert len(calls) == 3
+        finally:
+            await refresh.async_close()
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_forecast_city_is_the_trimmed_location_or_else_the_raw_source_name(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        hass = await async_start_hass(tmp_path)
+        calls: list[None] = []
+        _register_forecasts(hass, calls)
+        runtime = NuveRuntime(serial="00-000-000000")
+        refresh = ForecastRefresh(hass, runtime, weather_entity_id=WEATHER)
+        try:
+            for friendly_name, city in (("Coastal Forecast", "Coastal"), ("   ", "   ")):
+                hass.states.async_set(
+                    WEATHER, "cloudy", {"temperature_unit": "°C", "friendly_name": friendly_name}
+                )
+                await refresh.async_refresh()
+                assert runtime.forecast_status == "ok"
+                payload = runtime.forecast_payload
+                assert payload is not None
+                assert payload["city"]["name"] == city
+        finally:
+            await refresh.async_close()
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_forecast_schedule_coalesces_requests_made_while_one_is_in_flight(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        hass = await async_start_hass(tmp_path)
+        calls: list[None] = []
+        release = asyncio.Event()
+        _register_forecasts(hass, calls, release)
+        hass.states.async_set(WEATHER, "cloudy", {"temperature_unit": "°C"})
+        runtime = NuveRuntime(serial="00-000-000000")
+        refresh = ForecastRefresh(hass, runtime, weather_entity_id=WEATHER)
+        try:
+            refresh.schedule()
+            await _until(lambda: len(calls) == 1)
+            # Two more source updates arrive while the first fetch is in flight.
+            refresh.schedule()
+            refresh.schedule()
+            await asyncio.sleep(0)
+            assert len(calls) == 1
+
+            release.set()
+            await hass.async_block_till_done()
+            # They collapse into exactly one follow-up fetch.
+            assert len(calls) == 2
+            assert runtime.forecast_status == "ok"
+        finally:
+            await refresh.async_close()
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_forecast_schedule_starts_again_after_a_refresh_that_already_finished(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        hass = await async_start_hass(tmp_path)
+        calls: list[None] = []
+        _register_forecasts(hass, calls)
+        hass.states.async_set(WEATHER, "unavailable", {"temperature_unit": "°C"})
+        runtime = NuveRuntime(serial="00-000-000000")
+        refresh = ForecastRefresh(hass, runtime, weather_entity_id=WEATHER)
+        try:
+            # An unusable source finishes the refresh without ever suspending.
+            refresh.schedule()
+            await hass.async_block_till_done()
+            assert runtime.forecast_status == "source_unavailable"
+            assert calls == []
+
+            hass.states.async_set(WEATHER, "cloudy", {"temperature_unit": "°C"})
+            refresh.schedule()
+            await hass.async_block_till_done()
+            assert len(calls) == 1
+            assert runtime.forecast_status == "ok"
+        finally:
+            await refresh.async_close()
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
 
 
 def test_forecast_backfills_today_only_from_a_fresh_observation(tmp_path: Path) -> None:

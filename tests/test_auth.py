@@ -91,6 +91,40 @@ def test_expected_host_accepts_one_trailing_root_dot(host: str, expected: bool) 
     assert is_expected_host(host) is expected
 
 
+@pytest.mark.parametrize(
+    ("host", "allowlisted"),
+    [
+        (" devapi.nuvehvac.com", " devapi.nuvehvac.com"),
+        ("devapi.nuvehvac.com ", "devapi.nuvehvac.com "),
+        ("devapi.nuvehvac.com\n", "devapi.nuvehvac.com\n"),
+        ("\tdevapi.nuvehvac.com:443", "\tdevapi.nuvehvac.com"),
+    ],
+)
+def test_host_with_surrounding_whitespace_is_rejected_even_if_allowlisted(
+    host: str, allowlisted: str
+) -> None:
+    # Host syntax is enforced independently of the allowlist's contents.
+    assert is_expected_host(host) is False
+    assert is_expected_host(host, {allowlisted}) is False
+
+
+@pytest.mark.parametrize(
+    ("host", "allowlisted"),
+    [
+        ("", ""),
+        (".", ""),
+        (".:443", ""),
+        ("devapi.nuvehvac.com..", "devapi.nuvehvac.com."),
+        ("DEVAPI.NUVEHVAC.COM..:443", "devapi.nuvehvac.com."),
+    ],
+)
+def test_empty_or_doubly_dotted_hostname_is_rejected_even_if_allowlisted(
+    host: str, allowlisted: str
+) -> None:
+    assert is_expected_host(host) is False
+    assert is_expected_host(host, {allowlisted}) is False
+
+
 def test_ipv4_mapped_ipv6_addresses_match_their_ipv4_form() -> None:
     assert (
         is_allowed_source(

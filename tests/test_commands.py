@@ -10,13 +10,16 @@ import pytest
 from custom_components.nuve_local.commands import (
     _SETTINGS_FIELD_CHECKS,
     expand_settings_changes,
+    nearest_grid_stop_celsius,
     valid_backlight,
     valid_device_settings,
     valid_fan,
     valid_mode_id,
+    validated_auto_changes,
+    validated_command_celsius,
     validated_settings_changes,
 )
-from custom_components.nuve_local.const import DISPLAY_SETTINGS_KEYS
+from custom_components.nuve_local.const import BACKLIGHT_KEYS, DISPLAY_SETTINGS_KEYS
 from custom_components.nuve_local.errors import ControlNotReadyError
 from custom_components.nuve_local.protocol import (
     DEVICE_SETTINGS_KEYS,
@@ -197,3 +200,154 @@ def test_night_mode_command_times_are_normalized_to_device_form() -> None:
     upload_echo = copy.deepcopy(expanded["settings"])
     upload_echo["nightModeStart"] = "21:30"
     assert values_match(expanded, {"settings": upload_echo})
+
+
+@pytest.mark.parametrize("value", [True, False, "21", None])
+def test_command_temperatures_reject_non_numbers_even_inside_the_range(value: Any) -> None:
+    # Booleans are Python ints; a range containing 0 and 1 isolates the type check.
+    with pytest.raises(ValueError, match="invalid command temperature"):
+        validated_command_celsius(value, minimum=0.0, maximum=40.0)
+    with pytest.raises(ValueError, match="invalid command temperature"):
+        validated_command_celsius(value, minimum=0.0, maximum=40.0, grids=("celsius",))
+    for grid in ("celsius", "fahrenheit"):
+        with pytest.raises(ValueError, match="invalid command temperature"):
+            nearest_grid_stop_celsius(value, minimum=-20.0, maximum=40.0, grid=grid)
+
+
+def test_command_temperatures_accept_the_integers_a_boolean_would_alias() -> None:
+    assert validated_command_celsius(0, minimum=0.0, maximum=40.0) == 0.0
+    assert validated_command_celsius(1, minimum=0.0, maximum=40.0) == 1.0
+    assert nearest_grid_stop_celsius(1, minimum=-20.0, maximum=40.0, grid="celsius") == 1.0
+
+
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize("value", [{}, None, [], ["on"], ["brightness"], "on"])
+def test_empty_or_non_object_sections_are_rejected(value: Any, complete: bool) -> None:
+    assert valid_backlight(value, complete=complete) is False
+    assert valid_device_settings(value, complete=complete) is False
+
+
+@pytest.mark.parametrize("section", ["backlight", "settings"])
+def test_empty_section_command_is_rejected(section: str) -> None:
+    with pytest.raises(ControlNotReadyError):
+        validated_settings_changes({section: {}})
+
+
+EVERY_DISPLAY_SETTING = {
+    "brightness": 50,
+    "brightness_mode": 1,
+    "timeFormat": 0,
+    "tofEnabled": True,
+    "ledBlinkingEnabled": False,
+    "nightModeEnabled": True,
+    "nightModeStart": "22:00",
+    "nightModeEnd": "06:00",
+}
+
+
+def test_partial_sections_accept_exactly_every_writable_key() -> None:
+    assert set(BACKLIGHT) == BACKLIGHT_KEYS
+    assert valid_backlight(dict(BACKLIGHT), complete=False) is True
+    assert validated_settings_changes({"backlight": dict(BACKLIGHT)}) == {"backlight": BACKLIGHT}
+    assert valid_backlight({**BACKLIGHT, "extra": 1}, complete=False) is False
+
+    assert set(EVERY_DISPLAY_SETTING) == DISPLAY_SETTINGS_KEYS
+    assert valid_device_settings(dict(EVERY_DISPLAY_SETTING), complete=False) is True
+    validated = validated_settings_changes({"settings": dict(EVERY_DISPLAY_SETTING)})
+    assert validated["settings"] == {
+        **EVERY_DISPLAY_SETTING,
+        "nightModeStart": "22:00:00",
+        "nightModeEnd": "06:00:00",
+    }
+    assert valid_device_settings({**EVERY_DISPLAY_SETTING, "speaker": 50}, complete=False) is False
+
+
+def test_complete_sections_require_every_known_key() -> None:
+    assert valid_backlight(dict(BACKLIGHT), complete=True) is True
+    for key in sorted(BACKLIGHT_KEYS):
+        partial = {k: v for k, v in BACKLIGHT.items() if k != key}
+        assert valid_backlight(partial, complete=True) is False, key
+
+    complete = copy.deepcopy(settings_upload("00-000-000000")["settings"])
+    assert set(complete) == DEVICE_SETTINGS_KEYS
+    assert valid_device_settings(complete, complete=True) is True
+    for key in sorted(DEVICE_SETTINGS_KEYS):
+        partial = {k: v for k, v in complete.items() if k != key}
+        assert valid_device_settings(partial, complete=True) is False, key
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, {"humidity": 40}, {"temp": 21, "hold": True}, {"auto_temp_low": 20}],
+)
+def test_settings_command_rejects_empty_or_unknown_changes(changes: dict[str, Any]) -> None:
+    with pytest.raises(ControlNotReadyError):
+        validated_settings_changes(changes)
+
+
+def test_settings_command_accepts_a_single_known_change() -> None:
+    assert validated_settings_changes({"temp": 21}) == {"temp": 21.0}
+    assert validated_settings_changes({"temp": 21, "mode_id": 1}) == {"temp": 21.0, "mode_id": 1}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, {"temp": 21}, {"auto_temp_low": 20, "mode_id": 2}],
+)
+def test_auto_command_rejects_empty_or_unknown_changes(changes: dict[str, Any]) -> None:
+    with pytest.raises(ControlNotReadyError):
+        validated_auto_changes(changes)
+
+
+def test_auto_command_accepts_either_or_both_bounds() -> None:
+    assert validated_auto_changes({"auto_temp_low": 20}) == {"auto_temp_low": 20.0}
+    assert validated_auto_changes({"auto_temp_high": 24}) == {"auto_temp_high": 24.0}
+    assert validated_auto_changes({"auto_temp_low": 20, "auto_temp_high": 24}) == {
+        "auto_temp_low": 20.0,
+        "auto_temp_high": 24.0,
+    }
+
+
+def _night_baseline(start: str, end: str, *, enabled: bool) -> dict[str, Any]:
+    baseline: dict[str, Any] = settings_upload("00-000-000000")
+    baseline["settings"].update(
+        {"nightModeEnabled": enabled, "nightModeStart": start, "nightModeEnd": end}
+    )
+    return baseline
+
+
+@pytest.mark.parametrize(
+    "requested",
+    [{"nightModeStart": "06:00:00"}, {"nightModeEnd": "22:00:00"}],
+)
+def test_editing_one_night_bound_onto_the_other_is_rejected_while_disabled(
+    requested: dict[str, Any],
+) -> None:
+    baseline = _night_baseline("22:00:00", "06:00:00", enabled=False)
+    with pytest.raises(ControlNotReadyError):
+        expand_settings_changes(baseline, {"settings": requested})
+
+
+@pytest.mark.parametrize(
+    "requested",
+    [{"nightModeStart": "21:00:00"}, {"nightModeEnd": "07:00:00"}],
+)
+def test_editing_one_night_bound_to_a_distinct_minute_is_accepted(
+    requested: dict[str, Any],
+) -> None:
+    baseline = _night_baseline("22:00:00", "06:00:00", enabled=False)
+    expanded = expand_settings_changes(baseline, {"settings": requested})
+    assert expanded["settings"] == {**baseline["settings"], **requested}
+
+
+def test_equal_night_times_block_only_writes_that_touch_or_enable_night_mode() -> None:
+    unconfigured = _night_baseline("22:00:00", "22:00:00", enabled=False)
+    expanded = expand_settings_changes(unconfigured, {"settings": {"brightness": 40}})
+    assert expanded["settings"] == {**unconfigured["settings"], "brightness": 40}
+
+    with pytest.raises(ControlNotReadyError):
+        expand_settings_changes(unconfigured, {"settings": {"nightModeEnabled": True}})
+
+    enabled = _night_baseline("22:00:00", "22:00:00", enabled=True)
+    with pytest.raises(ControlNotReadyError):
+        expand_settings_changes(enabled, {"settings": {"brightness": 40}})

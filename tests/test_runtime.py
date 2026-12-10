@@ -12,6 +12,7 @@ import pytest
 
 import custom_components.nuve_local.runtime.rules as runtime_rules
 from custom_components.nuve_local.commands import validated_auto_changes, validated_settings_changes
+from custom_components.nuve_local.const import MAX_ALERT_ID, OUTDOOR_MAX_AGE_SECONDS
 from custom_components.nuve_local.errors import (
     CommandOutcomeUncertainError,
     CommandTimeoutError,
@@ -72,6 +73,175 @@ def test_authenticated_contact_and_expiry_notify_subscribers() -> None:
         assert runtime.state.available is False
         assert notifications == 2
         await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_last_seen_only_contacts_are_throttled_but_stay_exact() -> None:
+    async def scenario() -> None:
+        runtime = NuveRuntime(serial="00-000-000000")
+        published: list[datetime | None] = []
+        runtime.async_subscribe(lambda: published.append(runtime.state.last_seen))
+        start = datetime(2026, 8, 9, tzinfo=UTC)
+
+        # First contact makes the device available: published at once.
+        runtime.async_note_authenticated_contact(start)
+        assert published == [start]
+
+        # Healthy 5 s polls only advance last_seen: exact in memory, not published.
+        for seconds in range(5, 60, 5):
+            runtime.async_note_authenticated_contact(start + timedelta(seconds=seconds))
+            assert runtime.state.last_seen == start + timedelta(seconds=seconds)
+            assert runtime.state.available is True
+        assert published == [start]
+
+        # Sixty seconds after the last published value, it is published again.
+        minute = start + timedelta(seconds=60)
+        runtime.async_note_authenticated_contact(minute)
+        assert published == [start, minute]
+
+        # A real state change publishes immediately and restarts the window.
+        runtime.async_note_authenticated_contact(minute + timedelta(seconds=5))
+        assert len(published) == 2
+        runtime.async_set_paired()
+        assert published[-1] == minute + timedelta(seconds=5)
+        runtime.async_note_authenticated_contact(minute + timedelta(seconds=60))
+        assert len(published) == 3
+        runtime.async_note_authenticated_contact(minute + timedelta(seconds=65))
+        assert published[-1] == minute + timedelta(seconds=65)
+
+        # A backwards clock step is published rather than throttled for an hour.
+        stepped_back = start - timedelta(hours=1)
+        runtime.async_note_authenticated_contact(stepped_back)
+        assert published[-1] == stepped_back
+
+        # Reconnecting after the liveness timeout is published at once.
+        runtime._async_mark_unavailable()
+        assert runtime.state.available is False
+        count = len(published)
+        reconnect = stepped_back + timedelta(seconds=5)
+        runtime.async_note_authenticated_contact(reconnect)
+        assert len(published) == count + 1 and published[-1] == reconnect
+        assert runtime.state.available is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("expiring", ["monitor", "outdoor"])
+def test_freshness_expiry_bypasses_last_seen_throttle(expiring: str) -> None:
+    """A poll that finds monitor/outdoor freshness changed publishes at once.
+
+    Both freshness properties are derived from wall-clock age with no timer of
+    their own, so the 5 s poll is what must surface their expiry. Expiry is
+    simulated by ageing the underlying timestamps between two polls that are
+    well inside the 60 s last_seen throttle window.
+    """
+
+    async def scenario() -> None:
+        now = datetime.now(UTC)
+        runtime = NuveRuntime(
+            serial="00-000-000000",
+            last_monitor_upload=now,
+            state=NuveState(sample_time=now, records_received=1),
+        )
+        runtime.async_set_outdoor_temperature(12.5, "Garden", observed_at=now)
+        published: list[tuple[bool, bool]] = []
+        runtime.async_subscribe(
+            lambda: published.append((runtime.monitor_is_fresh, runtime.outdoor_is_fresh))
+        )
+        start = datetime(2026, 8, 9, tzinfo=UTC)
+
+        runtime.async_note_authenticated_contact(start)
+        assert published == [(True, True)]
+        runtime.async_note_authenticated_contact(start + timedelta(seconds=5))
+        assert published == [(True, True)], "steady-state poll must stay throttled"
+
+        if expiring == "monitor":
+            stale = now - timedelta(seconds=runtime_rules.MONITOR_MAX_AGE_SECONDS + 1)
+            runtime.last_monitor_upload = stale
+            runtime.state = replace(runtime.state, sample_time=stale)
+            expected = (False, True)
+        else:
+            runtime._outdoor.observed_at = now - timedelta(seconds=OUTDOOR_MAX_AGE_SECONDS + 1)
+            expected = (True, False)
+        assert (runtime.monitor_is_fresh, runtime.outdoor_is_fresh) == expected
+
+        # Still only 10 s after the last publication, yet listeners hear at once.
+        runtime.async_note_authenticated_contact(start + timedelta(seconds=10))
+        assert published == [(True, True), expected]
+        assert runtime.state.last_seen == start + timedelta(seconds=10)
+
+        # The new freshness is now published, so later polls throttle again.
+        runtime.async_note_authenticated_contact(start + timedelta(seconds=15))
+        assert published == [(True, True), expected]
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_alert_id_reaches_int32_max_exactly_then_wraps_to_one() -> None:
+    async def scenario() -> None:
+        runtime = NuveRuntime(serial="00-000-000000")
+        at = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        runtime.last_alert_id = MAX_ALERT_ID - 1
+        # The exact limit is still a valid Qt int and is emitted unchanged.
+        assert runtime.async_record_alert(("temp_high",), received_at=at) == MAX_ALERT_ID
+        # The next ID would overflow int32: wrap instead of repeating the limit.
+        assert runtime.async_record_alert(("temp_low",), received_at=at) == 1
+        assert runtime.last_alert_id == 1
+        # After wrapping, the clock-derived ID takes over again.
+        assert (
+            runtime.async_record_alert(("Unknown",), received_at=at)
+            == int(at.timestamp()) - 1_700_000_000
+        )
+        assert runtime.alert_count == 3
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_alert_ids_are_positive_int32_and_strictly_increasing() -> None:
+    async def scenario() -> None:
+        runtime = NuveRuntime(serial="00-000-000000")
+        notifications = 0
+
+        def listener() -> None:
+            nonlocal notifications
+            notifications += 1
+
+        runtime.async_subscribe(listener)
+        at = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        first = runtime.async_record_alert(("temp_high",), received_at=at)
+        assert first == int(at.timestamp()) - 1_700_000_000
+        # Same second, then a backwards clock step: still strictly increasing.
+        assert runtime.async_record_alert(("temp_low",), received_at=at) == first + 1
+        earlier = at - timedelta(days=1)
+        assert runtime.async_record_alert(("Unknown",), received_at=earlier) == first + 2
+        later = at + timedelta(seconds=30)
+        assert (
+            runtime.async_record_alert(("fan_malfunction", "temp_high"), received_at=later)
+            == int(later.timestamp()) - 1_700_000_000
+        )
+        assert runtime.last_alert_type == "fan_malfunction"
+        assert runtime.last_alert_types == ("fan_malfunction", "temp_high")
+        assert runtime.last_alert_at == later
+        assert runtime.alert_count == 4
+        assert notifications == 4
+
+        # A clock before the 2023 epoch still yields a positive ID.
+        fresh = NuveRuntime(serial="00-000-000000")
+        assert fresh.async_record_alert(("x",), received_at=datetime(2000, 1, 1, tzinfo=UTC)) == 1
+        # The ID never leaves the signed 32-bit range Qt's toInt() accepts.
+        far = datetime(2100, 1, 1, tzinfo=UTC)
+        assert fresh.async_record_alert(("x",), received_at=far) == 2**31 - 1
+
+        assert runtime.async_record_startup_report(received_at=at) == 1
+        assert runtime.async_record_startup_report(received_at=later) == 2
+        assert runtime.last_startup_report_at == later
+        assert notifications == 6
+        await runtime.async_shutdown()
+        await fresh.async_shutdown()
 
     asyncio.run(scenario())
 

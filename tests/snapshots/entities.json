@@ -1109,6 +1109,24 @@
   "unique_id_suffix": "heating_stage"
  },
  {
+  "device_class": null,
+  "entity_category": "diagnostic",
+  "entity_registry_enabled_default": true,
+  "has_entity_name": true,
+  "icon": null,
+  "mode": null,
+  "native_max_value": null,
+  "native_min_value": null,
+  "native_step": null,
+  "native_unit_of_measurement": null,
+  "options": null,
+  "platform": "sensor",
+  "state_class": null,
+  "suggested_display_precision": null,
+  "translation_key": "last_alert",
+  "unique_id_suffix": "last_alert"
+ },
+ {
   "device_class": "timestamp",
   "entity_category": null,
   "entity_registry_enabled_default": true,
@@ -1125,6 +1143,24 @@
   "suggested_display_precision": null,
   "translation_key": "last_seen",
   "unique_id_suffix": "last_seen"
+ },
+ {
+  "device_class": "timestamp",
+  "entity_category": "diagnostic",
+  "entity_registry_enabled_default": true,
+  "has_entity_name": true,
+  "icon": null,
+  "mode": null,
+  "native_max_value": null,
+  "native_min_value": null,
+  "native_step": null,
+  "native_unit_of_measurement": null,
+  "options": null,
+  "platform": "sensor",
+  "state_class": null,
+  "suggested_display_precision": null,
+  "translation_key": "last_startup_report",
+  "unique_id_suffix": "last_startup_report"
  },
  {
   "device_class": "temperature",

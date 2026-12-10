@@ -70,6 +70,21 @@ MAX_CONTRACTOR_LOGO_SIZE = 1024 * 1024
 TOKEN_PATTERN = r"[0-9a-fA-F]{64}"
 EXPECTED_HOSTS = frozenset({"devapi.nuvehvac.com", "devapi11.nuvehvac.com"})
 LIVENESS_TIMEOUT_SECONDS = 135
+# Healthy firmware polls every 5 s. A contact that changes nothing but last_seen
+# while already available is published at most this often; the in-memory value
+# (and every freshness check that uses it) stays exact.
+LAST_SEEN_NOTIFY_INTERVAL_SECONDS = 60
+# POST /api/sync/alerts: firmware 1.5.8 pushes one {"type": ...} item per alert.
+# Any bounded printable type is acknowledged so a future alert type cannot start
+# the firmware's uncapped 6 s retry loop.
+MAX_ALERTS_PER_PUSH = 32
+MAX_ALERT_TYPE_LENGTH = 128
+# The alert ID is a positive signed 32-bit integer derived from receipt time
+# (monotonic in memory), so acknowledging an alert never needs a disk write.
+ALERT_ID_EPOCH_OFFSET = 1_700_000_000
+MAX_ALERT_ID = 2**31 - 1
+EVENT_DEVICE_ALERT = f"{DOMAIN}_device_alert"
+EVENT_THERMOSTAT_STARTUP = f"{DOMAIN}_thermostat_startup"
 REQUEST_TIMEOUT_SECONDS = 10
 # How often direct TLS checks its certificate files for a renewal, and how soon it
 # checks again after files that changed could not be loaded (a renewal mid-write).

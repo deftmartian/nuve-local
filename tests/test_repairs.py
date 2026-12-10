@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
+
+from homeassistant.helpers import issue_registry as ir
 
 from custom_components.nuve_local.models import NuveMode, NuveState, NuveSystemType
 from custom_components.nuve_local.repairs import (
     BASELINE_ISSUE,
     FIRMWARE_ISSUE,
+    GRACED_ISSUES,
     ISSUE_KINDS,
+    ISSUE_SEVERITIES,
     MONITOR_ISSUE,
     OUTDOOR_ISSUE,
     PERSISTENCE_ISSUE,
+    RECOVERY_ISSUE,
     SCHEDULE_ISSUE,
     UNCERTAIN_ISSUE,
     NuveRepairManager,
@@ -24,6 +31,8 @@ from custom_components.nuve_local.repairs import (
 )
 from custom_components.nuve_local.runtime import NuveRuntime, UncertainCommand
 from tests.helpers import attach_memory_persistence, settings_upload
+
+COMPONENT = Path(__file__).parents[1] / "custom_components" / "nuve_local"
 
 
 def _ready_runtime() -> NuveRuntime:
@@ -87,6 +96,28 @@ def test_repair_conditions_are_actionable_and_nonoverlapping() -> None:
 
     unpaired = NuveRuntime(serial="00-000-000000", control_enabled=True)
     assert repair_conditions(unpaired) == {BASELINE_ISSUE}
+
+
+def test_unsupported_uploaded_firmware_is_a_repair_whatever_blocks_the_echo() -> None:
+    # Unpaired and with no configured firmware: the echo is blocked for a reason
+    # unrelated to firmware, yet the uploaded version alone is not allowlisted.
+    runtime = NuveRuntime(serial="00-000-000000", control_enabled=False)
+    runtime.settings_snapshot = settings_upload(runtime.serial, firmware_version="9.9.9")
+    assert runtime.bootstrap_firmware_version is None
+    assert runtime.canonical_response_block_reason == "not_paired"
+    assert repair_conditions(runtime) == {FIRMWARE_ISSUE}
+
+    runtime.settings_snapshot = settings_upload(runtime.serial, firmware_version="1.5.8")
+    assert repair_conditions(runtime) == frozenset()
+
+
+def test_allowlisted_uploaded_firmware_still_reports_a_canonical_firmware_block() -> None:
+    runtime = _ready_runtime()
+    runtime.control_enabled = False
+    runtime.bootstrap_firmware_version = None
+    assert runtime.baseline_firmware_version == "1.5.8"
+    assert runtime.canonical_response_block_reason == "firmware_unsupported"
+    assert repair_conditions(runtime) == {FIRMWARE_ISSUE}
 
 
 def test_persistence_and_uncertainty_report_even_with_control_disabled() -> None:
@@ -176,6 +207,83 @@ def test_entry_removal_deletes_only_stable_private_issue_ids(monkeypatch: Any) -
     assert len(set(deleted)) == len(ISSUE_KINDS)
     assert all(entry_id not in repair_id for repair_id in deleted)
     assert issue_id(entry_id, FIRMWARE_ISSUE) in deleted
+
+
+def test_outstanding_recovery_resync_is_a_graced_warning_repair() -> None:
+    runtime = _ready_runtime()
+    runtime.recovery_resync_required = True
+    assert runtime.control_authority_block_reason == "recovery_resync_required"
+    # Only the resync blocks control, so only its issue is raised.
+    assert repair_conditions(runtime) == {RECOVERY_ISSUE}
+    assert RECOVERY_ISSUE in ISSUE_KINDS
+    assert RECOVERY_ISSUE in GRACED_ISSUES
+    assert ISSUE_SEVERITIES[RECOVERY_ISSUE] == ir.IssueSeverity.WARNING
+
+    # The marker only gates control, like the other control-authority issues.
+    runtime.control_enabled = False
+    assert repair_conditions(runtime) == frozenset()
+    runtime.control_enabled = True
+
+    # A complete Settings upload plus a full monitor snapshot clear the marker.
+    runtime._note_recovery_full_monitor()
+    runtime._recovery_settings_upload_seen = True
+    runtime._note_recovery_full_monitor()
+    assert runtime.recovery_resync_required is False
+    assert repair_conditions(runtime) == frozenset()
+
+
+def test_manager_raises_a_stuck_recovery_resync_only_after_grace(monkeypatch: Any) -> None:
+    async def scenario() -> None:
+        created: list[tuple[str, Any, str]] = []
+        deleted: list[str] = []
+        monkeypatch.setattr(
+            "custom_components.nuve_local.repairs.ir.async_create_issue",
+            lambda hass, domain, issue_id, **kwargs: created.append(
+                (issue_id, kwargs["severity"], kwargs["translation_key"])
+            ),
+        )
+        monkeypatch.setattr(
+            "custom_components.nuve_local.repairs.ir.async_delete_issue",
+            lambda hass, domain, issue_id: deleted.append(issue_id),
+        )
+        runtime = _ready_runtime()
+        runtime.recovery_resync_required = True
+        manager = NuveRepairManager(object(), "entry-recovery", runtime, grace_seconds=0.01)  # type: ignore[arg-type]
+        manager.start()
+        assert created == []
+        await asyncio.sleep(0.02)
+        assert created == [
+            (
+                issue_id("entry-recovery", RECOVERY_ISSUE),
+                ir.IssueSeverity.WARNING,
+                RECOVERY_ISSUE,
+            )
+        ]
+        runtime.recovery_resync_required = False
+        manager.refresh()
+        assert deleted.count(issue_id("entry-recovery", RECOVERY_ISSUE)) == 1
+        manager.shutdown()
+
+        # A resync that finishes inside the grace period never reaches Repairs.
+        created.clear()
+        quick = _ready_runtime()
+        quick.recovery_resync_required = True
+        manager = NuveRepairManager(object(), "entry-quick", quick, grace_seconds=0.01)  # type: ignore[arg-type]
+        manager.start()
+        quick.recovery_resync_required = False
+        manager.refresh()
+        await asyncio.sleep(0.02)
+        assert created == []
+        manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_recovery_issue_has_translated_text() -> None:
+    for relative in ("strings.json", "translations/en.json"):
+        strings = json.loads((COMPONENT / relative).read_text())
+        issue = strings["issues"][RECOVERY_ISSUE]
+        assert issue["title"] and issue["description"]
 
 
 def test_stale_outdoor_data_is_a_repair_only_when_a_source_is_configured() -> None:

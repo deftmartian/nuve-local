@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import zlib
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,61 @@ def test_oversized_missing_or_relative_paths_fail_closed(tmp_path: Path) -> None
         load_validated_contractor_logo("relative/logo.png")
     with pytest.raises(ContractorLogoError, match="existing absolute file"):
         load_validated_contractor_logo(str(tmp_path))
+
+
+def _logo_of_size(size: int) -> bytes:
+    """Return a valid 750x375 RGBA PNG padded to exactly ``size`` bytes.
+
+    The padding is a private ancillary chunk inserted after IHDR, which PNG
+    decoders skip, so the image itself stays valid at any size.
+    """
+
+    buffer = BytesIO()
+    Image.new("RGBA", (750, 375), (10, 20, 30, 255)).save(buffer, format="PNG")
+    data = buffer.getvalue()
+    ihdr_end = 8 + 25  # signature, then the 13-byte IHDR chunk with its framing
+    padding = _chunk(b"nuVe", b"\0" * (size - len(data) - 12))
+    padded = data[:ihdr_end] + padding + data[ihdr_end:]
+    assert len(padded) == size
+    return padded
+
+
+def test_logo_of_exactly_the_size_limit_is_accepted(tmp_path: Path) -> None:
+    path = tmp_path / "limit.png"
+    data = _logo_of_size(MAX_CONTRACTOR_LOGO_SIZE)
+    path.write_bytes(data)
+
+    assert len(data) == 1_048_576
+    assert load_validated_contractor_logo(str(path)) == data
+
+
+def test_logo_one_byte_over_the_limit_is_rejected_without_reading_it(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    path = tmp_path / "over.png"
+    path.write_bytes(_logo_of_size(MAX_CONTRACTOR_LOGO_SIZE + 1))
+
+    def unexpected_read(self: Path) -> bytes:
+        raise AssertionError("an oversized logo must be rejected from its size alone")
+
+    monkeypatch.setattr(Path, "read_bytes", unexpected_read)
+    with pytest.raises(ContractorLogoError, match="one-megabyte"):
+        load_validated_contractor_logo(str(path))
+
+
+def test_logo_that_grows_past_the_limit_after_stat_is_rejected(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    path = tmp_path / "logo.png"
+    _write_png(path, (750, 375))
+    grown = _logo_of_size(MAX_CONTRACTOR_LOGO_SIZE + 1)
+
+    def read_grown(self: Path) -> bytes:
+        return grown
+
+    monkeypatch.setattr(Path, "read_bytes", read_grown)
+    with pytest.raises(ContractorLogoError, match="one-megabyte"):
+        load_validated_contractor_logo(str(path))
 
 
 def test_unreadable_logo_is_a_contractor_error(tmp_path: Path, monkeypatch: Any) -> None:

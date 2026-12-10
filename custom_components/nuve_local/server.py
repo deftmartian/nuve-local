@@ -42,6 +42,10 @@ from .const import (
     CONF_TOKEN_SHA256,
     CONF_TRUSTED_PROXY_IP,
     DEPLOYMENT_PROFILE_DIRECT_TLS,
+    EVENT_DEVICE_ALERT,
+    EVENT_THERMOSTAT_STARTUP,
+    MAX_ALERT_TYPE_LENGTH,
+    MAX_ALERTS_PER_PUSH,
     MAX_CONCURRENT_REQUESTS,
     MAX_REQUEST_SIZE,
     MAX_UNKNOWN_ENDPOINT_KEYS,
@@ -75,8 +79,35 @@ _REQUEST_TOKEN_FINGERPRINT = web.RequestKey("nuve_token_fingerprint", str)
 _REQUEST_PREPARED_RESPONSE = web.RequestKey("nuve_prepared_response", web.StreamResponse)
 # Firmware route literals without a ``?sn=`` template; the serial travels in the
 # JSON body and is validated by each handler (a query serial must still match).
-_BODY_SERIAL_PATHS = frozenset({"/api/sync/update", "/api/device/settings", "/api/device/system"})
+_BODY_SERIAL_PATHS = frozenset(
+    {"/api/sync/update", "/api/device/settings", "/api/device/system", "/api/sync/alerts"}
+)
 _WEATHER_UNITS = "metric"
+
+
+def _alert_types(body: dict[str, Any]) -> tuple[str, ...]:
+    """Return the validated alert types of one firmware alert push.
+
+    Firmware 1.5.8 sends ``{"alerts": [{"type": "<name>"}], "sn": "<serial>"}``.
+    Any bounded, printable type is accepted, including names this release does
+    not know, so a newer alert can never start the uncapped 6 s retry loop;
+    anything else is rejected so garbage can neither pair nor be recorded.
+    """
+
+    alerts = body.get("alerts")
+    if not isinstance(alerts, list) or not 1 <= len(alerts) <= MAX_ALERTS_PER_PUSH:
+        raise web.HTTPBadRequest(text="alerts must be a non-empty bounded list")
+    types: list[str] = []
+    for alert in alerts:
+        alert_type = alert.get("type") if isinstance(alert, dict) else None
+        if (
+            not isinstance(alert_type, str)
+            or not 1 <= len(alert_type) <= MAX_ALERT_TYPE_LENGTH
+            or not alert_type.isprintable()
+        ):
+            raise web.HTTPBadRequest(text="each alert needs a bounded printable type")
+        types.append(alert_type)
+    return tuple(types)
 
 
 async def _async_listener_certificate(
@@ -217,6 +248,7 @@ class NuveApiServer:
         app.router.add_post("/api/sync/update", self._update_settings)
         app.router.add_get("/api/sync/autoMode", self._get_auto_mode)
         app.router.add_post("/api/sync/autoMode", self._update_auto_mode)
+        app.router.add_post("/api/sync/alerts", self._sync_alerts)
         app.router.add_get("/api/sync/getContractorInfo", self._get_contractor_info)
         app.router.add_get("/api/contractor-logo", self._contractor_logo)
         app.router.add_get("/api/weather-current", self._weather_current)
@@ -662,17 +694,70 @@ class NuveApiServer:
         return web.json_response(_devapi_success_payload({}))
 
     async def _recovery_image(self, request: web.Request) -> web.Response:
-        """Acknowledge and discard startup recovery-image reports to stop 10 s retries.
+        """Acknowledge and discard recovery-image reports to stop 10 s retries.
 
-        The firmware retries this report every 10 s without a cap until it is
-        acknowledged, and nothing in it is retained. Any authenticated JSON
-        object is therefore acknowledged, whatever its shape; only a body that
-        is not a JSON object at all is rejected.
+        ``appStherm`` calls ``reportRecoveryInfomation`` from two native paths:
+        ``RecoveryUpdater::initialize()`` during application startup, and
+        ``recoveryDownloadingFinished`` after a recovery-image download completes.
+        Either report is retried every 10 s without a cap until an acknowledgement
+        arrives, so a lost reply also produces repeats. The body is the raw
+        ``/mnt/recovery/filesInfo.json``, which can be corrupt on the device, and
+        nothing in it is retained, so any authenticated body (already bounded by
+        the request-size limit) is read, discarded and acknowledged. Only the
+        receipt time and a count are kept, as thermostat-startup evidence.
         """
 
-        await self._json_object(request)
+        await request.read()
+        received_at = datetime.now(UTC)
+        count = self._runtime.async_record_startup_report(received_at=received_at)
+        self._hass.bus.async_fire(
+            EVENT_THERMOSTAT_STARTUP,
+            {
+                "entry_id": self._entry.entry_id,
+                "received_at": received_at.isoformat(),
+                "count": count,
+            },
+        )
         _LOGGER.debug("Acknowledged and discarded Nuve recovery-image report")
         return web.json_response(_devapi_success_payload({}))
+
+    async def _sync_alerts(self, request: web.Request) -> web.Response:
+        """Acknowledge one firmware alert push with the exact reply 1.5.8 accepts.
+
+        ``NUVE::Sync`` inherits ``DevApiExecutor``, whose ``prepareJsonResponse``
+        unwraps an object-typed ``data`` member and hands the callback that inner
+        object. Only when ``data`` is a JSON array does the callback receive the
+        raw root object instead. The alert lambda needs that root: success means
+        ``errors`` is absent (or an empty array) and ``data`` is a non-empty array
+        whose first element is an object carrying a positive 32-bit ``alert_id``,
+        i.e. ``{"data": [{"alert_id": n}]}``.
+
+        Do not switch this reply to ``_devapi_success_payload({"alert_id": n})``:
+        that wraps an object, the lambda then sees no ``data`` array, treats the
+        push as failed and ``appStherm`` retries it every 6 s without a cap.
+        """
+
+        body = await self._json_object(request)
+        if body.get("sn") != self._config[CONF_SERIAL]:
+            self._runtime.rejected_requests += 1
+            raise web.HTTPNotFound(text="unknown thermostat")
+        alert_types = _alert_types(body)
+        received_at = datetime.now(UTC)
+        alert_id = self._runtime.async_record_alert(alert_types, received_at=received_at)
+        self._hass.bus.async_fire(
+            EVENT_DEVICE_ALERT,
+            {
+                "entry_id": self._entry.entry_id,
+                "alert_type": alert_types[0],
+                "alert_types": list(alert_types),
+                "alert_id": alert_id,
+                "received_at": received_at.isoformat(),
+            },
+        )
+        _LOGGER.debug("Acknowledged Nuve device alert push with %d alert(s)", len(alert_types))
+        return web.json_response(
+            {"success": True, "status": "ok", "data": [{"alert_id": alert_id}]}
+        )
 
     async def _monitor_data(self, request: web.Request) -> web.Response:
         payload = await request.read()

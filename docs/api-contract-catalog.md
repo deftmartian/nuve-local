@@ -15,7 +15,7 @@ boolean passed to the client executor; vendor authorization policy is unknown.
 
 | ID | Firmware route | Method; auth; timeout | Owner | Behavior and consequence | Nuve Local support / details |
 | --- | --- | --- | --- | --- | --- |
-| R01 | `%0api/device/recovery-image?sn=%1` | POST; yes; 20 s | recovery report / `0x1f5280` | Raw compact/cached recovery JSON; response is transport-only; online failures retry every 10 s uncapped, while offline failure stalls retained filenames/hash data | Supported privacy-preserving acknowledgement (report discarded to stop 10 s retries); private research notes |
+| R01 | `%0api/device/recovery-image?sn=%1` | POST; yes; 20 s | recovery report / `0x1f5280` | Raw compact/cached recovery JSON; response is transport-only; online failures retry every 10 s uncapped, while offline failure stalls retained filenames/hash data | Supported privacy-preserving acknowledgement: any authenticated body, including a corrupt non-JSON `filesInfo.json`, is discarded and acknowledged to stop 10 s retries; only receipt time and count are kept (`last_startup_report` sensor, `nuve_local_thermostat_startup` event); private research notes |
 | R02 | `/api/customer` | GET; yes; 20 s | customer lookup / `0x1fc178` | Percent-encoded email query; empty success means new customer; returned contact data can persist despite mismatch warnings; retryable failures repeat at 5 s uncapped | Unsupported private onboarding lookup; private research notes |
 | R03 | `/api/device/settings` | POST; yes; 20 s | device preference push / `0x206044` | Complete preference/backlight projection; revision acknowledgement is delivery evidence, not later application proof; captured baseline is private persistent state | Supported strict observational ingestion; private research notes |
 | R04 | `/api/device/system` | POST; yes; 20 s | system push / `0x2066cc` | Complete 36-field HVAC/installer topology including serial and private SSID; partial/mismatched objects fail; no relay action | Supported complete read-only baseline ingestion; [field-matrix.md](field-matrix.md) |
@@ -32,7 +32,7 @@ boolean passed to the client executor; vendor authorization policy is unknown.
 | R15 | `api/monitor/data?sn=%0` | POST; yes; 20 s | live-data manager / `0x2aa0ac` | Raw `LiveDataPointList` protobuf; validated delivery drains file queue; sparse fields never mean zero and full-sync records establish authority | Supported with strict schema and range checks; private research notes |
 | R16 | `api/monitor/event?sn=%0` | POST; yes; 20 s | event-data manager / `0x2a472c` | Raw `EventList` protobuf; validated delivery drains queue; activity payload is discarded rather than logged or persisted | Supported privacy-preserving acknowledgement; private research notes |
 | R17 | `api/monitor/report?sn=%0` | POST; yes; 20 s | command report / `0x207d50` | Body contains result only; any parsed object succeeds; System uses at most three attempts separated by 60 s | Supported only for allowlisted command recovery; private research notes |
-| R18 | `api/sync/alerts` | POST; yes; 20 s | alert push / `0x206d54` | Device alert types plus serial; transport-only success consumes optional ID; failures retry at 6 s uncapped and disclose private alert state | Unsupported private alert sink; private research notes |
+| R18 | `api/sync/alerts` | POST; yes; 20 s | alert push / `0x206d54` | `{"alerts":[{"type"}],"sn"}` via `NUVE::Sync`, which inherits `DevApiExecutor`; its `prepareJsonResponse` unwraps an object-typed `data` and passes the raw root object to the callback only when `data` is a JSON array; the alert lambda succeeds only when `errors` is absent (or an empty array) and `data` is a non-empty array whose first element is an object holding `alert_id` (`{"data":[{"alert_id":n}]}`), which QML stores as the message ID; failures retry at 6 s uncapped | Supported local acknowledgement: body serial must match (a query serial, if present, too); any bounded printable type is accepted, malformed pushes get 400; reply is `{"success":true,"status":"ok","data":[{"alert_id":<positive int32>}]}` with a time-derived, strictly increasing ID that needs no storage. Never wrap it as `data:{"alert_id":n}` (the usual DevApi object envelope): the lambda then sees no `data` array and `appStherm` retries every 6 s. Types are shown in the `last_alert` sensor and `nuve_local_device_alert` event, never with serial or body |
 | R19 | `api/sync/autoMode?sn=%0` | GET/POST; yes; 20 s | Auto fetch/push / `0x1fa92c`, `0x2057b4` | Reads/writes complete Auto bounds; revision ack alone is insufficient and newer authoritative monitor evidence confirms control | Supported canonical read and guarded reversible control; private research notes |
 | R20 | `api/sync/clearSchedule2` | POST; yes; 20 s | schedule clear / `0x1ff694` | Serial/id query; permissive `errors` coercion; 3 s retry loses the original V2 argument; deletes effective schedule state | Unsupported destructive V2 mutation; [scheduling-protocol.md](scheduling-protocol.md) |
 | R21 | `api/sync/clearSchedules` | POST; yes; 20 s | schedule clear / `0x1ff694` | Serial/scheduleId query; permissive completion and no delivery-safe transaction; deletes legacy schedule state | Unsupported destructive legacy mutation; [scheduling-protocol.md](scheduling-protocol.md) |
@@ -56,15 +56,17 @@ boolean passed to the client executor; vendor authorization policy is unknown.
 
 ## Safety boundary
 
-The allowlist is exactly the 16 rows marked supported. It is not inferred from a
+The allowlist is exactly the 17 rows marked supported. It is not inferred from a
 known path, HTTP method, or harmless-looking name. Several unsupported calls mutate
 local identity or persistent state before acknowledgement; others can clear
 schedules, change timezone, lock the screen, reboot after reset, or exercise HVAC
 equipment. Unknown paths fail explicitly.
 
 “Supported” is also narrow. The Wi-Fi route acknowledges a report but never controls
-the radio; recovery-image reports are validated as JSON objects and discarded to stop uncapped
-10 s retries without exposing recovery updates; design temperatures return only the
+the radio; recovery-image reports are discarded unread (even when the device's copy is
+corrupt) to stop uncapped 10 s retries without exposing recovery updates; alert pushes
+keep only their firmware type names, receipt time, and a local ID, and never forward
+anything to a vendor sink; design temperatures return only the
 proven empty no-op; events are discarded; and command reports exist only as the
 terminal step of the allowlisted monitor-command recovery protocol. Settings and Auto
 control remain gated by exact firmware identity, complete private baselines, revision

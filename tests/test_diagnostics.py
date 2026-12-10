@@ -109,6 +109,43 @@ def test_diagnostics_use_an_allowlist_and_drop_raw_protocol_maps() -> None:
     asyncio.run(scenario())
 
 
+def test_diagnostics_report_alert_and_startup_evidence_without_identity() -> None:
+    async def scenario() -> None:
+        runtime = NuveRuntime(serial="PRIVATE-SERIAL")
+        entry = FakeEntry(
+            runtime_data=NuveRuntimeData(runtime=runtime, server=FakeServer()),  # type: ignore[arg-type]
+            data={"serial": "PRIVATE-SERIAL", "token_sha256": "b" * 64},
+        )
+        empty = (await async_get_config_entry_diagnostics(None, entry))["protocol"]  # type: ignore[arg-type]
+        assert empty["last_alert_type"] is None
+        assert empty["last_alert_at"] is None
+        assert empty["last_alert_id"] is None
+        assert empty["alert_count"] == 0
+        assert empty["last_startup_report_at"] is None
+        assert empty["startup_report_count"] == 0
+        assert empty["recovery_resync_required"] is False
+
+        at = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        alert_id = runtime.async_record_alert(("temp_high", "fan_malfunction"), received_at=at)
+        runtime.async_record_startup_report(received_at=at)
+        runtime.recovery_resync_required = True
+        diagnostics = await async_get_config_entry_diagnostics(None, entry)  # type: ignore[arg-type]
+        protocol = diagnostics["protocol"]
+        assert protocol["last_alert_type"] == "temp_high"
+        assert protocol["last_alert_at"] == at.isoformat()
+        assert protocol["last_alert_id"] == alert_id
+        assert protocol["alert_count"] == 1
+        assert protocol["last_startup_report_at"] == at.isoformat()
+        assert protocol["startup_report_count"] == 1
+        assert protocol["recovery_resync_required"] is True
+        rendered = repr(diagnostics)
+        assert "PRIVATE-SERIAL" not in rendered
+        assert "b" * 64 not in rendered
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_diagnostics_tolerate_missing_runtime_data() -> None:
     async def scenario() -> None:
         entry = FakeEntry(

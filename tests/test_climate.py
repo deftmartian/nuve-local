@@ -9,17 +9,29 @@ from datetime import UTC, datetime
 
 import pytest
 from homeassistant.components.climate import ATTR_TEMPERATURE
-from homeassistant.components.climate.const import HVACAction, HVACMode
+from homeassistant.components.climate.const import (
+    ATTR_TARGET_TEMP_HIGH,
+    ATTR_TARGET_TEMP_LOW,
+    HVACAction,
+    HVACMode,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.nuve_local.climate import NuveClimate
 from custom_components.nuve_local.models import NuveMode, NuveState
 from custom_components.nuve_local.runtime import NuveRuntime
+from tests.ha_harness import record_runtime_requests
 from tests.helpers import (
     accept_settings_snapshot,
     ready_runtime,
     settings_upload,
 )
+
+AUTO = 3
+
+
+def _f_to_c(fahrenheit: float) -> float:
+    return (fahrenheit - 32.0) * 5.0 / 9.0
 
 
 def _settings() -> dict[str, object]:
@@ -212,6 +224,98 @@ def test_climate_exposes_only_the_active_mode_target_model() -> None:
         assert entity.min_temp == 4.0
         assert entity.max_temp == 32.0
         await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_unattached_fahrenheit_thermostat_exposes_its_own_grid_stops() -> None:
+    async def scenario() -> None:
+        # Not yet added to Home Assistant: no display unit to project into, so the
+        # device's whole-Fahrenheit stops are exposed in exact canonical Celsius.
+        runtime = await ready_runtime(temperature_unit=1)
+        entity = NuveClimate(runtime)
+        try:
+            assert getattr(entity, "hass", None) is None
+            assert entity.min_temp == pytest.approx(_f_to_c(65))  # 18 C is 64.4 F
+            assert entity.max_temp == pytest.approx(_f_to_c(86))  # 30 C
+            runtime.state = replace(runtime.state, mode=NuveMode.AUTO)
+            assert entity.min_temp == pytest.approx(_f_to_c(40))  # 4 C is 39.2 F
+            assert entity.max_temp == pytest.approx(_f_to_c(89))  # 32 C is 89.6 F
+        finally:
+            await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_auto_bounds_outside_auto_are_rejected_one_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime()
+        requests = record_runtime_requests(monkeypatch, runtime)
+        entity = NuveClimate(runtime)
+        try:
+            assert entity.hvac_mode == HVACMode.HEAT
+            for kwargs in (
+                {ATTR_TARGET_TEMP_LOW: 19.0},
+                {ATTR_TARGET_TEMP_HIGH: 24.0},
+                {ATTR_TEMPERATURE: 22.0, ATTR_TARGET_TEMP_LOW: 19.0},
+                {ATTR_TEMPERATURE: 22.0, ATTR_TARGET_TEMP_HIGH: 24.0},
+            ):
+                with pytest.raises(ServiceValidationError) as err:
+                    await entity.async_set_temperature(**kwargs)
+                assert err.value.translation_key == "range_requires_auto", kwargs
+            assert requests == []
+        finally:
+            await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_auto_single_bound_is_bounded_by_the_kept_confirmed_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(mode_id=AUTO, auto_low=19.0, auto_high=23.0)
+        requests = record_runtime_requests(monkeypatch, runtime)
+        entity = NuveClimate(runtime)
+        try:
+            assert entity.hvac_mode == HVACMode.HEAT_COOL
+            # Reaching the kept bound leaves an empty range.
+            for kwargs in ({ATTR_TARGET_TEMP_LOW: 23.0}, {ATTR_TARGET_TEMP_HIGH: 19.0}):
+                with pytest.raises(ServiceValidationError) as err:
+                    await entity.async_set_temperature(**kwargs)
+                assert err.value.translation_key == "invalid_auto_range", kwargs
+            assert requests == []
+
+            # One stop short of it sends only the moved bound.
+            await entity.async_set_temperature(**{ATTR_TARGET_TEMP_LOW: 22.0})
+            await entity.async_set_temperature(**{ATTR_TARGET_TEMP_HIGH: 20.0})
+            assert requests == [
+                ("auto", {"auto_temp_low": 22.0}),
+                ("auto", {"auto_temp_high": 20.0}),
+            ]
+        finally:
+            await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_heat_target_is_sent_when_no_target_is_known_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime()
+        runtime.state = replace(runtime.state, target_temperature=None)
+        requests = record_runtime_requests(monkeypatch, runtime)
+        entity = NuveClimate(runtime)
+        try:
+            assert entity.hvac_mode == HVACMode.HEAT
+            assert entity.native_target_temperature is None
+            await entity.async_set_temperature(**{ATTR_TEMPERATURE: 22.0})
+            assert requests == [("settings", {"temp": 22.0})]
+        finally:
+            await runtime.async_shutdown()
 
     asyncio.run(scenario())
 

@@ -525,3 +525,115 @@ def test_unexpected_reseal_error_degrades_to_read_only_recovery(tmp_path: Path) 
     import asyncio
 
     asyncio.run(scenario())
+
+
+class _RewrappingStore(_UnderlyingStore):
+    """Commit a Store file whose wrapper or data a test has altered after the write."""
+
+    def __init__(self, path: Path, rewrap: Any) -> None:
+        super().__init__(path)
+        self.rewrap = rewrap
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self.persisted = copy.deepcopy(data)
+        outer = {
+            "version": self.version,
+            "minor_version": self.minor_version,
+            "key": self.key,
+            "data": copy.deepcopy(data),
+        }
+        Path(self.path).write_text(json.dumps(self.rewrap(outer)))
+
+
+def _with(**changes: Any) -> Any:
+    return lambda outer: {**outer, **changes}
+
+
+def _stale_data(outer: dict[str, Any]) -> dict[str, Any]:
+    """A readable, well-wrapped object that is not the envelope just written."""
+
+    return {**outer, "data": {**outer["data"], "commit_id": "0" * 32}}
+
+
+UNVERIFIABLE_COMMITS = {
+    "stale data object": _stale_data,
+    "wrapper is a list": lambda outer: [outer],
+    "wrong version": _with(version=2),
+    "wrong minor version": _with(minor_version=2),
+    "wrong key": _with(key="nuve_local.other.baselines"),
+    "data is not an object": lambda outer: {**outer, "data": [outer["data"]]},
+}
+
+
+@pytest.mark.parametrize("case", UNVERIFIABLE_COMMITS, ids=list(UNVERIFIABLE_COMMITS))
+def test_store_refuses_a_commit_whose_readback_is_not_the_exact_envelope(
+    tmp_path: Path, case: str
+) -> None:
+    async def scenario() -> None:
+        underlying = _RewrappingStore(tmp_path / "rewrapped.json", UNVERIFIABLE_COMMITS[case])
+        store = _baseline_store(underlying)
+        with pytest.raises(NuveProtocolError, match="commit could not be verified"):
+            await store.async_save(_data())
+        assert store._last_good_envelope is None
+
+    import asyncio
+
+    asyncio.run(scenario())
+
+
+def test_store_accepts_a_readback_wrapper_without_a_minor_version(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        def drop_minor(outer: dict[str, Any]) -> dict[str, Any]:
+            return {key: value for key, value in outer.items() if key != "minor_version"}
+
+        store = _baseline_store(_RewrappingStore(tmp_path / "legacy.json", drop_minor))
+        await store.async_save(_data())
+        assert store._last_good_envelope is not None
+        assert store._last_good_envelope["settings"]["temp"] == 21.5
+
+    import asyncio
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("section", ["settings", "auto_mode"])
+def test_partial_baseline_saves_incomplete_and_restores_only_its_section(
+    tmp_path: Path, section: str
+) -> None:
+    async def scenario() -> None:
+        data = {key: value for key, value in _data().items() if key.startswith(section)}
+        underlying = _UnderlyingStore(tmp_path / "partial.json")
+        await _baseline_store(underlying).async_save(data)
+
+        persisted = underlying.persisted
+        assert persisted is not None
+        assert persisted["complete"] is False
+        # Only a settings upload seeds the immutable initial capture.
+        assert ("initial_capture" in persisted) is (section == "settings")
+
+        restored = await _baseline_store(underlying).async_load(serial=SERIAL)
+        assert set(restored) == set(data)
+        assert restored[f"{section}_revision"] == data[f"{section}_revision"]
+
+    import asyncio
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("missing", ["settings", "settings_revision"])
+def test_settings_without_its_revision_pair_is_refused_before_commit(
+    tmp_path: Path, missing: str
+) -> None:
+    async def scenario() -> None:
+        data = _data()
+        del data[missing]
+        underlying = _UnderlyingStore(tmp_path / "unpaired.json")
+        store = _baseline_store(underlying)
+        with pytest.raises(NuveProtocolError, match="storage validation failed"):
+            await store.async_save(data)
+        assert underlying.persisted is None
+        assert store._last_good_envelope is None
+
+    import asyncio
+
+    asyncio.run(scenario())

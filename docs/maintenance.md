@@ -77,6 +77,8 @@ versions in CI. Its Dependency Dashboard is a repository issue.
    range, if one is claimed beyond the minimum.
 4. Build the deterministic component archive with `scripts/build_release.py` and
    publish it with its SHA-256 checksum as release assets on both Forgejo and GitHub.
+   The script refuses to build while tracked component files differ from `HEAD`
+   (worktree or index); `--allow-dirty` overrides this for local experiments only.
 5. Compare the complete staged and deployed component inventories before activation;
    never copy selected Python files from different revisions.
 6. Run Home Assistant's configuration check, preserve a private rollback copy, and

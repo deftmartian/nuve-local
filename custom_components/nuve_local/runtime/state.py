@@ -73,6 +73,21 @@ class RuntimeState:
     _recovery_settings_upload_seen: bool = field(default=False, repr=False)
     _recovery_full_monitor_seen: bool = field(default=False, repr=False)
     outdoor_sources_configured: bool = False
+    # Acknowledged firmware alert pushes and startup (recovery-image) reports.
+    # Runtime-only: alert types are firmware enum names; no serial or body is kept.
+    last_alert_type: str | None = None
+    last_alert_types: tuple[str, ...] = ()
+    last_alert_at: datetime | None = None
+    last_alert_id: int | None = None
+    alert_count: int = 0
+    last_startup_report_at: datetime | None = None
+    startup_report_count: int = 0
+    # The last_seen value listeners last saw; throttles last_seen-only updates.
+    _published_last_seen: datetime | None = field(default=None, init=False, repr=False)
+    # (monitor_is_fresh, outdoor_is_fresh) when listeners were last notified.
+    # Both are time-derived with no timer of their own, so a change here must
+    # bypass the last_seen throttle to reach entities and Repairs promptly.
+    _published_freshness: tuple[bool, bool] | None = field(default=None, init=False, repr=False)
     _listeners: set[Callable[[], None]] = field(default_factory=set)
     _liveness_timer: OneShotTimer = field(default_factory=OneShotTimer, init=False, repr=False)
     _bootstrap_timer: OneShotTimer = field(default_factory=OneShotTimer, init=False, repr=False)

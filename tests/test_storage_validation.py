@@ -75,6 +75,15 @@ def test_an_armed_bootstrap_journal_survives_a_restart() -> None:
     assert restored["settings_revision_floor"] == REVISION
 
 
+def test_a_bootstrap_journal_expiring_just_after_arming_is_kept() -> None:
+    expires_at = ARMED_AT + timedelta(microseconds=1)
+    restored = validate_stored_baselines(
+        _bootstrap_envelope(expires_at=expires_at.isoformat()), serial=SERIAL
+    )
+
+    assert restored["bootstrap"]["expires_at"] == expires_at
+
+
 def test_a_partly_served_bootstrap_journal_is_kept() -> None:
     restored = validate_stored_baselines(_bootstrap_envelope(settings_served=True), serial=SERIAL)
 
@@ -113,6 +122,10 @@ BOOTSTRAP_REJECTIONS = {
     "expires_at is missing": (_set_bootstrap("expires_at", None), "expires_at is missing"),
     "expires before armed": (
         _set_bootstrap("expires_at", (ARMED_AT - timedelta(seconds=1)).isoformat()),
+        "journal is invalid",
+    ),
+    "expires exactly when armed": (
+        _set_bootstrap("expires_at", ARMED_AT.isoformat()),
         "journal is invalid",
     ),
     "served flag is not boolean": (_set_bootstrap("settings_served", 1), "journal is invalid"),
@@ -180,6 +193,17 @@ ENVELOPE_REJECTIONS = {
         _set("uncertain_command", {"kind": "settings", "desired": {"temp": 21}, "revision": 1}),
         "uncertain command revision is invalid",
     ),
+    "uncertain temperature is boolean": (
+        _set("uncertain_command", {"kind": "settings", "desired": {"temp": True}}),
+        "uncertain temp is invalid",
+    ),
+    "uncertain Auto bound is boolean": (
+        _set(
+            "uncertain_command",
+            {"kind": "auto", "desired": {"auto_temp_low": True, "auto_temp_high": 23.0}},
+        ),
+        "uncertain auto_temp_low is invalid",
+    ),
 }
 
 
@@ -190,6 +214,31 @@ def test_invalid_baseline_envelopes_are_rejected(case: str) -> None:
     mutate(envelope)
 
     with pytest.raises(NuveProtocolError, match=message):
+        validate_stored_baselines(_seal(envelope), serial=SERIAL)
+
+
+def _partial_envelope(section: str) -> dict[str, Any]:
+    data = {
+        "settings": settings_upload(SERIAL),
+        "settings_revision": REVISION,
+        "auto_mode": {"auto_temp_low": 19.0, "auto_temp_high": 23.0},
+        "auto_mode_revision": "2026-08-09 06:00:01",
+    }
+    partial = {key: value for key, value in data.items() if key.startswith(section)}
+    return _build_storage_envelope(partial, serial=SERIAL, previous=None, saved_at=ARMED_AT)
+
+
+@pytest.mark.parametrize("section", ["settings", "auto_mode"])
+def test_a_partial_baseline_is_valid_only_when_marked_incomplete(section: str) -> None:
+    envelope = _partial_envelope(section)
+    assert envelope["complete"] is False
+    restored = validate_stored_baselines(envelope, serial=SERIAL)
+    other = "auto_mode" if section == "settings" else "settings"
+    assert section in restored
+    assert other not in restored
+
+    envelope["complete"] = True
+    with pytest.raises(NuveProtocolError, match="does not match its contents"):
         validate_stored_baselines(_seal(envelope), serial=SERIAL)
 
 

@@ -42,7 +42,9 @@ def display_location_name(value: Any) -> str | None:
     if not isinstance(value, str) or not (name := value.strip()):
         return None
     suffix = " forecast"
-    if name.casefold().endswith(suffix) and len(name) > len(suffix):
+    # Compare the original tail, not a casefolded copy: casefolding can change
+    # the length (a ligature expands), and the slice below indexes the original.
+    if len(name) > len(suffix) and name[-len(suffix) :].casefold() == suffix:
         name = name[: -len(suffix)].rstrip()
     return name or None
 

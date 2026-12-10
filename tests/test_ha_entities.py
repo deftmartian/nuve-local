@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 from homeassistant.components.light import ATTR_HS_COLOR
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
     ATTR_UNIT_OF_MEASUREMENT,
@@ -18,19 +20,22 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
+from custom_components.nuve_local.auth import token_sha256
 from custom_components.nuve_local.button import NuveBaselineCaptureButton
 from custom_components.nuve_local.commands import (
     expand_settings_changes,
     validated_settings_changes,
 )
+from custom_components.nuve_local.const import EVENT_DEVICE_ALERT, EVENT_THERMOSTAT_STARTUP
 from custom_components.nuve_local.light import FIXED_SHADE_HUE
 from custom_components.nuve_local.models import NuveState
 from custom_components.nuve_local.runtime import NuveRuntime
 from custom_components.nuve_local.runtime.rules import changed_fields
+from custom_components.nuve_local.server import NuveApiServer
 from tests.ha_harness import (
     SERIAL,
     async_mount,
@@ -356,6 +361,160 @@ def test_unconfigured_equal_night_times_do_not_block_other_display_writes(
             await call
             await hass.async_block_till_done()
             assert _state(hass, brightness_mode).state == "adaptive"
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+_TOKEN = "c" * 64
+_HTTP_HEADERS = {"Host": "nuve-local.example.net", "Authorization": f"Bearer {_TOKEN}"}
+
+
+class _DiscardingStore:
+    async def async_save(self, data: dict[str, Any]) -> None:
+        return None
+
+
+def _serve(hass: HomeAssistant, runtime: NuveRuntime, entry: ConfigEntry) -> TestClient:
+    """Return an HTTP client for the real listener app bound to this Core and entry."""
+
+    server = NuveApiServer(
+        hass=hass,
+        entry=entry,
+        runtime=runtime,
+        config={**entry.data, **entry.options},
+        baseline_store=_DiscardingStore(),  # type: ignore[arg-type]
+    )
+    return TestClient(TestServer(server._create_app()))
+
+
+def _paired_local_entry(hass: HomeAssistant, runtime: NuveRuntime) -> ConfigEntry:
+    # The test client connects from loopback directly, without a proxy.
+    return attach_entry(
+        hass,
+        runtime,
+        thermostat_ip="127.0.0.1",
+        trusted_proxy_ip="",
+        token_sha256=token_sha256(_TOKEN),
+    )
+
+
+def _capture(hass: HomeAssistant, event_type: str) -> list[Event]:
+    events: list[Event] = []
+
+    @callback
+    def record(event: Event) -> None:
+        events.append(event)
+
+    hass.bus.async_listen(event_type, record)
+    return events
+
+
+def test_device_alert_push_reaches_its_sensor_and_bus_event_end_to_end(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        hass = await async_start_hass(tmp_path)
+        runtime = await ready_runtime()
+        entry = _paired_local_entry(hass, runtime)
+        await async_mount(hass, entry, "sensor")
+        alert_id = entity_id_for(hass, "sensor", "last_alert")
+        events = _capture(hass, EVENT_DEVICE_ALERT)
+        try:
+            # Nothing reported yet: unavailable rather than a fabricated state.
+            assert _state(hass, alert_id).state == STATE_UNAVAILABLE
+
+            async with _serve(hass, runtime, entry) as client:
+                reply = await client.post(
+                    "/api/sync/alerts",
+                    headers=_HTTP_HEADERS,
+                    json={"alerts": [{"type": "humidity_high"}], "sn": SERIAL},
+                )
+                assert reply.status == 200
+                body = await reply.json()
+                await hass.async_block_till_done()
+
+            # The exact RestApi wire shape the firmware's callback requires.
+            assert "errors" not in body
+            assert body["success"] is True and body["status"] == "ok"
+            assert isinstance(body["data"], list) and len(body["data"]) == 1
+            wire_id = body["data"][0]["alert_id"]
+            assert type(wire_id) is int and 0 < wire_id <= 2**31 - 1
+
+            state = _state(hass, alert_id)
+            assert state.state == "humidity_high"
+            assert state.attributes["alert_id"] == wire_id
+            assert state.attributes["alert_types"] == ["humidity_high"]
+            assert state.attributes["alert_count"] == 1
+            received_at = datetime.fromisoformat(state.attributes["received_at"])
+            assert received_at == runtime.last_alert_at
+
+            assert len(events) == 1
+            assert events[0].data == {
+                "entry_id": entry.entry_id,
+                "alert_type": "humidity_high",
+                "alert_types": ["humidity_high"],
+                "alert_id": wire_id,
+                "received_at": received_at.isoformat(),
+            }
+            # friendly_name is the pre-existing device name; the alert adds no identity.
+            alert_attributes = {
+                key: state.attributes[key]
+                for key in ("alert_id", "alert_types", "received_at", "alert_count")
+            }
+            for rendered in (repr(events[0].data), repr(alert_attributes)):
+                assert SERIAL not in rendered
+                assert _TOKEN not in rendered
+                assert token_sha256(_TOKEN) not in rendered
+
+            # Like last_seen, the alert stays visible after the device goes quiet.
+            runtime.state = replace(runtime.state, available=False)
+            await _publish(hass, runtime)
+            assert _state(hass, alert_id).state == "humidity_high"
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_corrupt_startup_report_is_acknowledged_and_shown_end_to_end(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        hass = await async_start_hass(tmp_path)
+        runtime = await ready_runtime()
+        entry = _paired_local_entry(hass, runtime)
+        await async_mount(hass, entry, "sensor")
+        startup_id = entity_id_for(hass, "sensor", "last_startup_report")
+        events = _capture(hass, EVENT_THERMOSTAT_STARTUP)
+        try:
+            assert _state(hass, startup_id).state == STATE_UNAVAILABLE
+            assert _state(hass, startup_id).attributes.get("device_class") == "timestamp"
+
+            async with _serve(hass, runtime, entry) as client:
+                reply = await client.post(
+                    f"/api/device/recovery-image?sn={SERIAL}",
+                    headers={**_HTTP_HEADERS, "Content-Type": "application/json"},
+                    data=b'{"files": [\x00\xff truncated',
+                )
+                assert reply.status == 200
+                assert await reply.json() == {"success": True, "status": "ok", "data": {}}
+                await hass.async_block_till_done()
+
+            received_at = runtime.last_startup_report_at
+            assert received_at is not None
+            shown = datetime.fromisoformat(_state(hass, startup_id).state)
+            assert abs(shown - received_at) < timedelta(seconds=1)
+            assert len(events) == 1
+            assert events[0].data == {
+                "entry_id": entry.entry_id,
+                "received_at": received_at.isoformat(),
+                "count": 1,
+            }
+            assert SERIAL not in repr(events[0].data)
+            assert _TOKEN not in repr(events[0].data)
+
+            # The startup timestamp stays available while the device is offline.
+            runtime.state = replace(runtime.state, available=False)
+            await _publish(hass, runtime)
+            assert _state(hass, startup_id).state != STATE_UNAVAILABLE
         finally:
             await async_stop_hass(hass, runtime)
 

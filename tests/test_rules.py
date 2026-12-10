@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import struct
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,16 +18,79 @@ from custom_components.nuve_local.protocol import (
 from custom_components.nuve_local.runtime import rules
 from custom_components.nuve_local.runtime.rules import (
     current_monitor_sample_time,
+    monitor_gap_expired,
+    monitor_is_fresh,
     monitor_observed_at,
+    monitor_sample_is_post_queue,
     unsent_delivery_horizon,
     valid_auto_pair,
     values_equivalent,
     values_match,
 )
 
+NOW = datetime(2026, 8, 9, 6, 0, tzinfo=UTC)
+MAX_AGE = timedelta(seconds=rules.MONITOR_MAX_AGE_SECONDS)
+SKEW = timedelta(seconds=rules.MONITOR_FUTURE_SKEW_SECONDS)
+EPSILON = timedelta(microseconds=1)
+
 
 def _float32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def test_valid_auto_pair_requires_strictly_ordered_bounds() -> None:
+    assert valid_auto_pair(20.0, 20.5)
+    assert not valid_auto_pair(20.0, 20.0)
+    assert not valid_auto_pair(20.5, 20.0)
+
+
+@pytest.mark.parametrize(
+    ("last_upload", "sample_time", "records_received", "fresh"),
+    [
+        (NOW, NOW, 1, True),
+        (NOW, NOW, 0, False),
+        (None, NOW, 1, False),
+        (NOW, None, 1, False),
+        # Upload age is bounded on both sides: a future upload is not fresh.
+        (NOW + EPSILON, NOW, 1, False),
+        (NOW - MAX_AGE, NOW, 1, True),
+        (NOW - MAX_AGE - EPSILON, NOW, 1, False),
+        # Sample age tolerates device clock skew ahead, and the same max age.
+        (NOW, NOW + SKEW, 1, True),
+        (NOW, NOW + SKEW + EPSILON, 1, False),
+        (NOW, NOW - MAX_AGE, 1, True),
+        (NOW, NOW - MAX_AGE - EPSILON, 1, False),
+    ],
+)
+def test_monitor_is_fresh_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    last_upload: datetime | None,
+    sample_time: datetime | None,
+    records_received: int,
+    fresh: bool,
+) -> None:
+    monkeypatch.setattr(rules, "datetime", SimpleNamespace(now=lambda tz=None: NOW))
+    assert monitor_is_fresh(last_upload, sample_time, records_received) is fresh
+
+
+def test_monitor_gap_expires_only_strictly_beyond_max_age() -> None:
+    assert monitor_gap_expired(None, NOW) is False
+    assert monitor_gap_expired(NOW - MAX_AGE, NOW) is False
+    assert monitor_gap_expired(NOW - MAX_AGE - EPSILON, NOW) is True
+
+
+def test_current_monitor_sample_time_inclusive_skew_and_age_bounds() -> None:
+    assert current_monitor_sample_time(NOW + SKEW, NOW, None) == NOW + SKEW
+    assert current_monitor_sample_time(NOW + SKEW + EPSILON, NOW, None) is None
+    assert current_monitor_sample_time(NOW - MAX_AGE, NOW, None) == NOW - MAX_AGE
+    assert current_monitor_sample_time(NOW - MAX_AGE - EPSILON, NOW, None) is None
+    assert current_monitor_sample_time(NOW.replace(tzinfo=None), NOW, None) is None
+    assert current_monitor_sample_time(None, NOW, None) is None
+
+
+def test_post_queue_evidence_must_strictly_clear_the_skew_margin() -> None:
+    assert monitor_sample_is_post_queue(NOW + SKEW, NOW) is False
+    assert monitor_sample_is_post_queue(NOW + SKEW + EPSILON, NOW) is True
 
 
 def test_values_match_tolerates_fahrenheit_float32_round_trip() -> None:
