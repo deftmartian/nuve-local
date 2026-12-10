@@ -63,7 +63,7 @@ schedules, change timezone, lock the screen, reboot after reset, or exercise HVA
 equipment. Unknown paths fail explicitly.
 
 “Supported” is also narrow. The Wi-Fi route acknowledges a report but never controls
-the radio; recovery-image reports are schema-checked and discarded to stop uncapped
+the radio; recovery-image reports are validated as JSON objects and discarded to stop uncapped
 10 s retries without exposing recovery updates; design temperatures return only the
 proven empty no-op; events are discarded; and command reports exist only as the
 terminal step of the allowlisted monitor-command recovery protocol. Settings and Auto
