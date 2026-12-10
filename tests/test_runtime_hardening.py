@@ -8,15 +8,19 @@ import copy
 import logging
 import struct
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+import custom_components.nuve_local.runtime.rules as runtime_rules
 from custom_components.nuve_local.errors import (
     CommandOutcomeUncertainError,
+    ControlNotReadyError,
     ControlStateChangedError,
     PersistenceUnavailableError,
+    RuntimeStoppedError,
 )
 from custom_components.nuve_local.models import NuveMode, NuveState, NuveSystemType
 from custom_components.nuve_local.protocol import next_revision
@@ -29,6 +33,7 @@ from custom_components.nuve_local.runtime.timers import OneShotTimer
 from custom_components.nuve_local.runtime.tracing import RuntimeTracer
 from tests.helpers import (
     accept_auto_mode_snapshot,
+    accept_partial_settings,
     accept_settings_snapshot,
     attach_memory_persistence,
     ready_runtime,
@@ -465,6 +470,432 @@ def test_double_cancelled_waiter_still_releases_the_single_flight_slot() -> None
         runtime._persistence.lock.release()
         await asyncio.sleep(0.01)
         assert runtime._pending_command is None
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+# --- Confirmation at the production 30 s clock-skew margin ----------------------
+
+
+def _monitor(at: datetime, **fields: Any) -> NuveState:
+    return NuveState(available=True, last_seen=at, sample_time=at, records_received=1, **fields)
+
+
+async def _deliver(runtime: NuveRuntime, operation: Any) -> asyncio.Task[None]:
+    assert runtime_rules.MONITOR_FUTURE_SKEW_SECONDS == 30  # never patched here
+    command = asyncio.create_task(operation)
+    await asyncio.sleep(0)
+    pending = runtime._pending_command
+    assert pending is not None
+    if pending.kind == "settings":
+        await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+    else:
+        await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
+    assert pending.delivered and pending.delivered_at is not None
+    await asyncio.sleep(0.002)
+    return command
+
+
+def _settings_echo(runtime: NuveRuntime, **changes: Any) -> dict[str, Any]:
+    upload = copy.deepcopy(runtime.settings_snapshot)
+    assert upload is not None
+    upload.update(changes)
+    return upload
+
+
+def test_settings_echo_then_monitor_confirms_at_real_skew() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=5)
+        command = await _deliver(runtime, runtime.async_request_settings_change({"temp": 22.0}))
+
+        accept_settings_snapshot(
+            runtime, _settings_echo(runtime, temp=22.0), received_at=datetime.now(UTC)
+        )
+        assert not command.done()
+        await asyncio.sleep(0.002)
+        # Same device second as delivery: inside the 30 s skew window.
+        await runtime.async_process_monitor_state(
+            _monitor(datetime.now(UTC), target_temperature=22.0)
+        )
+        await command
+        assert runtime.uncertain_command is None
+        assert runtime.settings_snapshot is not None and runtime.settings_snapshot["temp"] == 22.0
+        assert runtime.control_ready is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_settings_monitor_then_echo_confirms_at_real_skew() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=5)
+        command = await _deliver(runtime, runtime.async_request_settings_change({"temp": 22.0}))
+        pending = runtime._pending_command
+        assert pending is not None
+
+        await runtime.async_process_monitor_state(
+            _monitor(datetime.now(UTC), target_temperature=22.0)
+        )
+        assert not command.done()
+        assert pending.matching_monitor_received_at is not None
+        # The baseline still holds the pre-command value until confirmation.
+        assert runtime.settings_snapshot is not None and runtime.settings_snapshot["temp"] == 21.5
+
+        await asyncio.sleep(0.002)
+        received_at = datetime.now(UTC)
+        echo = _settings_echo(runtime, temp=22.0)
+        _, candidate = runtime.prepare_settings_snapshot(echo, received_at=received_at)
+        assert "uncertain_command" not in candidate
+        assert candidate["live_data_command_time"] == pending.revision
+        accept_settings_snapshot(runtime, echo, received_at=received_at)
+        await command
+        assert runtime.uncertain_command is None
+        assert runtime.live_data_command_time == pending.revision
+        assert runtime.state.target_temperature == 22.0
+        assert runtime.authoritative_control_monitor_seen is True
+        assert runtime.control_ready is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_auto_monitor_then_echo_confirms_at_real_skew() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=5)
+        command = await _deliver(
+            runtime, runtime.async_request_auto_mode_change({"auto_temp_low": 20.0})
+        )
+        await runtime.async_process_monitor_state(
+            _monitor(datetime.now(UTC), auto_temperature_low=20.0, auto_temperature_high=23.0)
+        )
+        assert not command.done()
+
+        await asyncio.sleep(0.002)
+        received_at = datetime.now(UTC)
+        upload = {"auto_temp_low": 20.0, "auto_temp_high": 23.0, "is_active": False}
+        upload["mode"] = "heating"
+        _, candidate = runtime.prepare_auto_mode_snapshot(upload, received_at=received_at)
+        assert "uncertain_command" not in candidate
+        accept_auto_mode_snapshot(runtime, upload, received_at=received_at)
+        await command
+        assert runtime.uncertain_command is None
+        assert runtime.auto_mode_snapshot == {"auto_temp_low": 20.0, "auto_temp_high": 23.0}
+        assert runtime.control_ready is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_auto_echo_then_monitor_confirms_at_real_skew() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=5)
+        command = await _deliver(
+            runtime, runtime.async_request_auto_mode_change({"auto_temp_high": 24.0})
+        )
+        upload = {"auto_temp_low": 19.0, "auto_temp_high": 24.0, "is_active": False}
+        upload["mode"] = "heating"
+        accept_auto_mode_snapshot(runtime, upload, received_at=datetime.now(UTC))
+        assert not command.done()
+        await asyncio.sleep(0.002)
+        await runtime.async_process_monitor_state(
+            _monitor(datetime.now(UTC), auto_temperature_high=24.0)
+        )
+        await command
+        assert runtime.uncertain_command is None
+        assert runtime.control_ready is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_contradicted_same_second_monitor_does_not_confirm_with_a_later_echo() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=0.2)
+        command = await _deliver(runtime, runtime.async_request_settings_change({"temp": 22.0}))
+        pending = runtime._pending_command
+        assert pending is not None
+        await runtime.async_process_monitor_state(
+            _monitor(datetime.now(UTC), target_temperature=22.0)
+        )
+        await asyncio.sleep(0.002)
+        # A schedule or local edit moved it back before the echo arrived.
+        await runtime.async_process_monitor_state(
+            _monitor(datetime.now(UTC), target_temperature=21.5)
+        )
+        assert pending.matching_monitor_received_at is None
+        await asyncio.sleep(0.002)
+        accept_settings_snapshot(
+            runtime, _settings_echo(runtime, temp=22.0), received_at=datetime.now(UTC)
+        )
+        with pytest.raises(CommandOutcomeUncertainError):
+            await command
+        assert runtime.uncertain_command is not None
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_monitor_before_delivery_second_is_never_remembered() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=0.2)
+        command = await _deliver(runtime, runtime.async_request_settings_change({"temp": 22.0}))
+        pending = runtime._pending_command
+        assert pending is not None and pending.delivered_at is not None
+        # Received after delivery, but sampled in an earlier device second.
+        earlier = pending.delivered_at.replace(microsecond=0) - timedelta(seconds=1)
+        runtime.state = replace(runtime.state, sample_time=earlier - timedelta(seconds=1))
+        await runtime.async_process_monitor_state(
+            NuveState(
+                available=True,
+                last_seen=datetime.now(UTC),
+                sample_time=earlier,
+                target_temperature=22.0,
+                records_received=1,
+            )
+        )
+        assert pending.matching_monitor_received_at is None
+        accept_settings_snapshot(
+            runtime, _settings_echo(runtime, temp=22.0), received_at=datetime.now(UTC)
+        )
+        with pytest.raises(CommandOutcomeUncertainError):
+            await command
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_uncertain_setpoint_drives_a_fresh_full_monitor_instead_of_a_stale_echo() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=0.05)
+        now = datetime.now(UTC)
+        delivered_at = now - timedelta(seconds=40)
+        command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
+        await asyncio.sleep(0)
+        await runtime.async_get_settings_response(requested_at=delivered_at)
+        with pytest.raises(CommandOutcomeUncertainError):
+            await command
+        uncertain = runtime.uncertain_command
+        assert uncertain is not None and uncertain.delivered_at == delivered_at
+        stale_command_time = runtime.live_data_command_time
+
+        # Inside the skew window the non-reverting uncertain echo is kept.
+        early = await runtime.async_get_settings_response(
+            requested_at=delivered_at + timedelta(seconds=10)
+        )
+        assert early["setting"]["command_time"] == stale_command_time
+
+        # Past it, cycle the non-applying reset/wake pair instead of repeating
+        # the already-run push_live_data pair the firmware ignores.
+        reset = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        assert "temp" not in reset and "command" not in reset["setting"]
+        assert await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
+        wake = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        assert "temp" not in wake
+        assert wake["setting"]["command"] == "push_live_data"
+        assert wake["setting"]["command_time"] not in (stale_command_time, None)
+        assert runtime.uncertain_command is not None
+
+        # The resulting full snapshot resolves the uncertainty.
+        await runtime.async_process_monitor_state(
+            _full_monitor(datetime.now(UTC), target_temperature=22.0)
+        )
+        assert runtime.uncertain_command is None
+        canonical = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        assert canonical["temp"] == 22.0
+        assert runtime.control_ready is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_uncertain_fan_command_keeps_the_upload_provoking_echo() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime()
+        runtime.uncertain_command = UncertainCommand(
+            kind="settings",
+            desired={"fan": {"mode": 1, "workingPerHour": 40}},
+            delivered_at=datetime.now(UTC) - timedelta(minutes=5),
+            revision=runtime.settings_revision,
+            prior_revision=runtime.settings_revision,
+        )
+        response = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        # Fan state is not in monitor telemetry; only the full upload resolves it.
+        assert "temp" in response
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_reset_is_always_followed_by_its_wake() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime()
+        runtime._monitor_resync_next = "wake"  # a reset was served last
+        wake = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        assert wake["setting"]["command"] == "push_live_data"
+        assert "temp" not in wake
+        canonical = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+        assert "temp" in canonical
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_partial_push_echoing_a_delivered_display_command_keeps_monitor_authority() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=5)
+        prior_upload = runtime.last_settings_upload
+        command = await _deliver(
+            runtime, runtime.async_request_settings_change({"backlight": {"value": 0.5}})
+        )
+        pending = runtime._pending_command
+        assert pending is not None
+        snapshot = runtime.settings_snapshot
+        assert snapshot is not None
+        push = {**copy.deepcopy(snapshot["settings"]), "sn": runtime.serial}
+        push["backlight"] = copy.deepcopy(pending.desired["backlight"])
+        accept_partial_settings(runtime, "settings", push, received_at=datetime.now(UTC))
+        assert runtime.authoritative_control_monitor_seen is True
+        assert runtime.last_settings_upload == prior_upload
+        assert not command.done()  # a partial push is not the confirming upload
+
+        await asyncio.sleep(0.002)
+        full = copy.deepcopy(runtime.settings_snapshot)
+        assert full is not None
+        accept_settings_snapshot(runtime, full, received_at=datetime.now(UTC))
+        await command
+        assert runtime.control_ready is True
+
+        # A push that differs from the command still revokes authority.
+        command = await _deliver(
+            runtime, runtime.async_request_settings_change({"backlight": {"value": 0.25}})
+        )
+        changed_push = {**copy.deepcopy(snapshot["settings"]), "sn": runtime.serial}
+        changed_push["backlight"] = {**pending.desired["backlight"], "value": 0.3}
+        changed_at = datetime.now(UTC)
+        accept_partial_settings(runtime, "settings", changed_push, received_at=changed_at)
+        assert runtime.authoritative_control_monitor_seen is False
+        assert runtime.last_settings_upload == changed_at
+        await runtime.async_shutdown()
+        with pytest.raises(RuntimeStoppedError):
+            await command
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("monitor_first", [True, False])
+def test_resealed_recovery_marker_needs_settings_upload_and_full_monitor(
+    monitor_first: bool,
+) -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime()
+        saved = attach_memory_persistence(runtime)
+        runtime.async_restore_persistent_baselines(
+            {**runtime.persistent_baselines(), "recovery_resync_required": True}
+        )
+        assert runtime.recovery_resync_required is True
+        assert runtime.persistence_fault_latched is False
+        assert runtime.control_authority_block_reason == "recovery_resync_required"
+        assert runtime.persistent_baselines()["recovery_resync_required"] is True
+        with pytest.raises(ControlNotReadyError):
+            await runtime.async_request_settings_change({"temp": 22.0})
+
+        async def full_monitor() -> None:
+            await asyncio.sleep(0.002)
+            await runtime.async_process_monitor_state(_full_monitor(datetime.now(UTC)))
+
+        async def settings_upload_() -> None:
+            await asyncio.sleep(0.002)
+            upload = copy.deepcopy(runtime.settings_snapshot)
+            assert upload is not None
+            received_at = datetime.now(UTC)
+            revision, candidate = runtime.prepare_settings_snapshot(upload, received_at=received_at)
+            assert ("recovery_resync_required" in candidate) is (not monitor_first)
+            await runtime.async_persist_and_commit(
+                candidate,
+                lambda: runtime.async_accept_settings_snapshot(
+                    upload, received_at=received_at, prepared_revision=revision
+                ),
+            )
+
+        first, second = (
+            (full_monitor, settings_upload_) if monitor_first else (settings_upload_, full_monitor)
+        )
+        await first()
+        assert runtime.recovery_resync_required is True
+        assert runtime.control_authority_block_reason == "recovery_resync_required"
+        await second()
+        assert runtime.recovery_resync_required is False
+        assert "recovery_resync_required" not in saved[-1]
+        assert runtime.control_ready is True
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_unsent_journal_is_refreshed_before_a_later_send() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=5)
+        saved = attach_memory_persistence(runtime)
+        command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
+        await asyncio.sleep(0)
+        pending = runtime._pending_command
+        assert pending is not None
+        # A prior request journaled the write-ahead record and was cancelled
+        # before writing any body: delivered, but with no delivery boundary.
+        async with runtime.persistence_lock:
+            await runtime._async_journal_delivery(pending, requested_at=datetime.now(UTC))
+        stale = runtime.uncertain_command
+        assert stale is not None and pending.delivered and pending.delivered_at is None
+        runtime.uncertain_command = replace(
+            stale, journaled_at=datetime.now(UTC) - timedelta(minutes=10)
+        )
+
+        poll_started = datetime.now(UTC)
+        sent: list[dict[str, Any]] = []
+
+        async def sender(body: dict[str, Any]) -> None:
+            # By the time any byte is written, the journal is durably current.
+            journal = runtime.uncertain_command
+            assert journal is not None and journal.journaled_at is not None
+            assert journal.journaled_at >= poll_started
+            assert (
+                saved[-1]["uncertain_command"]["journaled_at"] == journal.journaled_at.isoformat()
+            )
+            assert saved[-1]["uncertain_command"]["revision"] == pending.revision
+            sent.append(body)
+
+        await runtime.async_get_settings_response(requested_at=poll_started, response_sender=sender)
+        assert sent and sent[0]["temp"] == 22.0
+        assert pending.delivered_at is not None
+        await runtime.async_shutdown()
+        with pytest.raises(RuntimeStoppedError):
+            await command
+
+    asyncio.run(scenario())
+
+
+def test_timeout_then_cancel_still_releases_the_single_flight_slot() -> None:
+    async def scenario() -> None:
+        runtime = await ready_runtime(timeout=0.01)
+        command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
+        await asyncio.sleep(0)
+        assert runtime._pending_command is not None
+
+        # Hold the coordinator lock across the timeout, so the timed-out waiter
+        # is blocked in its release when it is cancelled.
+        await runtime._persistence.lock.acquire()
+        await asyncio.sleep(0.05)
+        assert not command.done()
+        command.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await command
+        assert runtime._pending_command is not None
+
+        runtime._persistence.lock.release()
+        await asyncio.sleep(0.01)
+        assert runtime._pending_command is None
+        assert runtime.control_ready is True
         await runtime.async_shutdown()
 
     asyncio.run(scenario())

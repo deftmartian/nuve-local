@@ -27,6 +27,8 @@ class RuntimeReadiness(RuntimeState):
 
         if canonical_reason := self.canonical_response_block_reason:
             return canonical_reason
+        if self.recovery_resync_required:
+            return "recovery_resync_required"
         if not self.state.available:
             return "device_unavailable"
         if not self.has_auto_mode_baseline:

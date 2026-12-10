@@ -97,4 +97,6 @@ class RuntimeTransactions(RuntimeReadiness):
             }
         if self.uncertain_command is not None:
             data["uncertain_command"] = serialize_uncertainty(self.uncertain_command)
+        if self.recovery_resync_required:
+            data["recovery_resync_required"] = True
         return data

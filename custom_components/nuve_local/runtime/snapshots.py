@@ -8,12 +8,18 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from ..errors import ControlNotReadyError
+from ..errors import ControlNotReadyError, require
 from ..models import NuveMode
 from ..protocol import next_revision, parse_auto_mode_baseline
 from .command_lifecycle import RuntimeCommands
 from .records import UncertainCommand
-from .rules import ACTIVE_SCHEDULE_TYPES, command_payload, latest_revision, values_equivalent
+from .rules import (
+    ACTIVE_SCHEDULE_TYPES,
+    command_payload,
+    latest_revision,
+    values_equivalent,
+    values_match,
+)
 
 
 class RuntimeSnapshots(RuntimeCommands):
@@ -35,11 +41,42 @@ class RuntimeSnapshots(RuntimeCommands):
         candidate["settings_revision_floor"] = latest_revision(
             self.settings_revision_floor, revision
         )
-        if self._settings_owned_upload_result(incoming, received_at) is not None:
+        settings_result, permitted_changes, canonical_echo = self._settings_upload_evidence(
+            incoming, received_at
+        )
+        if settings_result is not None:
             candidate.pop("uncertain_command", None)
+        elif self._echo_confirms_matching_monitor(
+            "settings", canonical_echo=canonical_echo, permitted_changes=permitted_changes
+        ):
+            candidate.pop("uncertain_command", None)
+            candidate["live_data_command_time"] = require(
+                self._pending_command, "pending command"
+            ).revision
+        if self._recovery_upload_completes_resync():
+            candidate.pop("recovery_resync_required", None)
         if candidate.get("live_data_command_time") is None:
             candidate["live_data_command_time"] = revision
         return revision, candidate
+
+    def _settings_upload_evidence(
+        self, incoming: dict[str, Any], received_at: datetime
+    ) -> tuple[str | None, frozenset[str], bool]:
+        """Classify one full upload identically for prepare and accept."""
+
+        settings_result = self._settings_owned_upload_result(incoming, received_at)
+        permitted_changes = self._delivered_echo_changes(
+            "settings",
+            incoming,
+            received_at=received_at,
+        )
+        canonical_echo = self._settings_snapshot_is_canonical_echo(
+            incoming,
+            permitted_changes=permitted_changes,
+        )
+        if settings_result == "state_changed":
+            canonical_echo = False
+        return settings_result, permitted_changes, canonical_echo
 
     def async_accept_settings_snapshot(
         self,
@@ -52,24 +89,22 @@ class RuntimeSnapshots(RuntimeCommands):
 
         incoming = copy.deepcopy(snapshot)
         pending = self._pending_command
-        settings_result = self._settings_owned_upload_result(incoming, received_at)
         revision = prepared_revision
-        permitted_changes = self._delivered_echo_changes(
-            "settings",
-            incoming,
-            received_at=received_at,
+        settings_result, permitted_changes, canonical_echo = self._settings_upload_evidence(
+            incoming, received_at
         )
-        canonical_echo = self._settings_snapshot_is_canonical_echo(
-            incoming,
-            permitted_changes=permitted_changes,
+        echo_confirms = settings_result is None and self._echo_confirms_matching_monitor(
+            "settings", canonical_echo=canonical_echo, permitted_changes=permitted_changes
         )
-        if settings_result == "state_changed":
-            canonical_echo = False
         if canonical_echo and permitted_changes and pending is not None:
             pending.coherent_echo_received_at = received_at
         complete_pending = (
             pending is not None and pending.kind == "settings" and not pending.delivered
         )
+        if self._recovery_upload_completes_resync():
+            self.recovery_resync_required = False
+        elif self.recovery_resync_required:
+            self._recovery_settings_upload_seen = True
 
         self.settings_snapshot = incoming
         self.settings_revision = revision
@@ -119,6 +154,13 @@ class RuntimeSnapshots(RuntimeCommands):
                 self._complete_pending(settings_result)
             else:
                 self._notify_listeners()
+        elif echo_confirms and pending is not None:
+            self._tracer.record(
+                "monitor_confirmation", family="settings", result="echo_after_monitor"
+            )
+            self.live_data_command_time = pending.revision
+            self.uncertain_command = None
+            self._complete_pending("confirmed")
         elif complete_pending:
             self._complete_pending("state_changed")
         else:
@@ -136,7 +178,28 @@ class RuntimeSnapshots(RuntimeCommands):
         candidate["auto_mode"] = incoming
         candidate["auto_mode_revision"] = revision
         candidate["auto_revision_floor"] = latest_revision(self.auto_revision_floor, revision)
+        permitted_changes, canonical_echo = self._auto_upload_evidence(incoming, received_at)
+        if self._echo_confirms_matching_monitor(
+            "auto", canonical_echo=canonical_echo, permitted_changes=permitted_changes
+        ):
+            candidate.pop("uncertain_command", None)
         return revision, candidate
+
+    def _auto_upload_evidence(
+        self, incoming: dict[str, Any], received_at: datetime
+    ) -> tuple[frozenset[str], bool]:
+        """Classify one Auto upload identically for prepare and accept."""
+
+        permitted_changes = self._delivered_echo_changes(
+            "auto",
+            incoming,
+            received_at=received_at,
+        )
+        canonical_echo = self._auto_snapshot_is_canonical_echo(
+            incoming,
+            permitted_changes=permitted_changes,
+        )
+        return permitted_changes, canonical_echo
 
     def async_accept_auto_mode_snapshot(
         self,
@@ -154,14 +217,9 @@ class RuntimeSnapshots(RuntimeCommands):
         incoming = parse_auto_mode_baseline(snapshot)
         pending = self._pending_command
         revision = prepared_revision
-        permitted_changes = self._delivered_echo_changes(
-            "auto",
-            incoming,
-            received_at=received_at,
-        )
-        canonical_echo = self._auto_snapshot_is_canonical_echo(
-            incoming,
-            permitted_changes=permitted_changes,
+        permitted_changes, canonical_echo = self._auto_upload_evidence(incoming, received_at)
+        echo_confirms = self._echo_confirms_matching_monitor(
+            "auto", canonical_echo=canonical_echo, permitted_changes=permitted_changes
         )
         if canonical_echo and permitted_changes and pending is not None:
             pending.coherent_echo_received_at = received_at
@@ -191,7 +249,11 @@ class RuntimeSnapshots(RuntimeCommands):
             revision,
             preserve=permitted_changes if canonical_echo else frozenset(),
         )
-        if complete_pending:
+        if echo_confirms:
+            self._tracer.record("monitor_confirmation", family="auto", result="echo_after_monitor")
+            self.uncertain_command = None
+            self._complete_pending("confirmed")
+        elif complete_pending:
             self._complete_pending("state_changed")
         else:
             self._notify_listeners()
@@ -317,6 +379,12 @@ class RuntimeSnapshots(RuntimeCommands):
         revokes full-monitor authority exactly like a changed full upload, and a
         queued (undelivered) HA command for a changed section is withdrawn as
         superseded instead of re-sending the stale value over the local edit.
+        The exception is the firmware's own post-delivery echo of a delivered HA
+        display command: when the changed sections are exactly the command's
+        desired sections with exactly its values, the push is a coherent echo
+        (as ``_delivered_echo_changes`` treats a full upload) and keeps monitor
+        authority. It still does not confirm the command; only the later full
+        Settings upload does.
         """
 
         received_at = received_at or datetime.now(UTC)
@@ -326,18 +394,22 @@ class RuntimeSnapshots(RuntimeCommands):
             for key in ("settings", "backlight", "system")
             if not values_equivalent(prepared_snapshot.get(key), previous.get(key))
         )
+        expected = self._delivered_partial_echo_sections(
+            changed, prepared_snapshot, received_at=received_at
+        )
+        revoking = changed - expected
         revision = prepared_revision
         self.settings_snapshot = copy.deepcopy(prepared_snapshot)
         self.settings_revision = revision
         self.settings_revision_floor = latest_revision(self.settings_revision_floor, revision)
         self.settings_upload_observed_at = received_at
-        if changed:
+        if revoking:
             self.last_settings_upload = received_at
             self.authoritative_control_monitor_seen = False
         self._tracer.record(
             "upload_echo",
             family="settings",
-            result="changed" if changed else "canonical",
+            result="changed" if revoking else "expected_command" if expected else "canonical",
             at=received_at,
         )
         pending = self._pending_command
@@ -348,6 +420,29 @@ class RuntimeSnapshots(RuntimeCommands):
                 pending.payload = command_payload(self.settings_snapshot, pending.desired)
         self.async_update_state(replace(self.state, settings_revision=revision))
         return revision
+
+    def _delivered_partial_echo_sections(
+        self,
+        changed: frozenset[str],
+        prepared_snapshot: dict[str, Any],
+        *,
+        received_at: datetime,
+    ) -> frozenset[str]:
+        """Return the changed sections that exactly echo a delivered command."""
+
+        pending = self._pending_command
+        if (
+            not changed
+            or pending is None
+            or pending.kind != "settings"
+            or not pending.delivered
+            or pending.delivered_at is None
+            or received_at <= pending.delivered_at
+            or changed != frozenset(pending.desired)
+            or not values_match(pending.desired, prepared_snapshot)
+        ):
+            return frozenset()
+        return changed
 
     def async_accept_current_sensors(
         self, snapshot: dict[str, Any], *, received_at: datetime
@@ -394,6 +489,14 @@ class RuntimeSnapshots(RuntimeCommands):
             # proof that no command was delivered, so writes remain latched off.
             self.persistence_healthy = False
             self.persistence_fault_latched = True
+        # The session after a previous-good reseal is writable, but its
+        # baselines may predate the lost write: keep control closed until fresh
+        # device evidence for both families replaces them.
+        self.recovery_resync_required = (
+            data.get("recovery_resync_required") is True or self.persistence_recovered_from_previous
+        )
+        self._recovery_settings_upload_seen = False
+        self._recovery_full_monitor_seen = False
 
         settings = data.get("settings")
         settings_revision = data.get("settings_revision")

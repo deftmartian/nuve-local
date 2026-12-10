@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -25,7 +26,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM, UnitSystem
 
-import custom_components.nuve_local.runtime.rules as runtime_rules
 from custom_components.nuve_local.climate import NuveClimate
 from custom_components.nuve_local.models import NuveMode, NuveState
 from custom_components.nuve_local.runtime import NuveRuntime
@@ -36,7 +36,7 @@ from tests.ha_harness import (
     attach_entry,
     record_runtime_requests,
 )
-from tests.helpers import ready_runtime
+from tests.helpers import accept_auto_mode_snapshot, accept_settings_snapshot, ready_runtime
 
 ENTITY_ID = "climate.nuve_samo_00_000_000000"
 AUTO = 3
@@ -74,18 +74,34 @@ async def _until(predicate: Callable[[], bool]) -> None:
 
 
 async def _confirm_by_monitor(runtime: NuveRuntime, **fields: Any) -> None:
+    """Confirm at the production 30 s skew: delivery-second monitor, then coherent echo."""
+
+    pending = runtime._pending_command
+    assert pending is not None and pending.delivered
     await asyncio.sleep(0.002)
     now = datetime.now(UTC)
     await runtime.async_process_monitor_state(
         NuveState(available=True, last_seen=now, sample_time=now, records_received=1, **fields)
     )
+    assert runtime._pending_command is pending  # not confirmable until the echo
+    await asyncio.sleep(0.002)
+    received_at = datetime.now(UTC)
+    if pending.kind == "settings":
+        upload = copy.deepcopy(runtime.settings_snapshot)
+        assert upload is not None
+        upload.update(copy.deepcopy(pending.desired))
+        accept_settings_snapshot(runtime, upload, received_at=received_at)
+    else:
+        auto = copy.deepcopy(runtime.auto_mode_snapshot)
+        assert auto is not None
+        auto.update(copy.deepcopy(pending.desired))
+        accept_auto_mode_snapshot(
+            runtime, {**auto, "is_active": False, "mode": "heating"}, received_at=received_at
+        )
 
 
-def test_metric_service_sets_a_whole_celsius_target_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_metric_service_sets_a_whole_celsius_target_end_to_end(tmp_path: Path) -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         hass, runtime, _ = await _climate(tmp_path, METRIC_SYSTEM)
         try:
             state = hass.states.get(ENTITY_ID)
@@ -142,12 +158,9 @@ def test_metric_service_keeps_whole_celsius_semantics(
     asyncio.run(scenario())
 
 
-def test_fahrenheit_service_sets_a_whole_fahrenheit_target_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_fahrenheit_service_sets_a_whole_fahrenheit_target_end_to_end(tmp_path: Path) -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
-        hass, runtime, _ = await _climate(tmp_path, US_CUSTOMARY_SYSTEM)
+        hass, runtime, _ = await _climate(tmp_path, US_CUSTOMARY_SYSTEM, temperature_unit=1)
         try:
             state = hass.states.get(ENTITY_ID)
             assert state is not None
@@ -178,7 +191,7 @@ def test_fahrenheit_service_accepts_every_displayed_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
-        hass, runtime, _ = await _climate(tmp_path, US_CUSTOMARY_SYSTEM)
+        hass, runtime, _ = await _climate(tmp_path, US_CUSTOMARY_SYSTEM, temperature_unit=1)
         requests = record_runtime_requests(monkeypatch, runtime)
         try:
             stops = [stop for stop in range(65, 87) if stop != 71]  # 71 F is displayed now
@@ -203,12 +216,134 @@ def test_fahrenheit_service_accepts_every_displayed_stop(
     asyncio.run(scenario())
 
 
-def test_fahrenheit_auto_range_changes_only_the_moved_bound_end_to_end(
+def test_us_customary_celsius_thermostat_stays_on_whole_celsius_end_to_end(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        # The thermostat itself displays Celsius (temperatureUnit 0); only Home
+        # Assistant shows Fahrenheit. Wire setpoints stay whole Celsius.
+        hass, runtime, _ = await _climate(tmp_path, US_CUSTOMARY_SYSTEM, temperature_unit=0)
+        try:
+            state = hass.states.get(ENTITY_ID)
+            assert state is not None
+            assert state.attributes[ATTR_TARGET_TEMP_STEP] == 1.8  # one whole Celsius
+            assert state.attributes[ATTR_MIN_TEMP] == 64  # 18 C shown as 64 F
+            assert state.attributes[ATTR_MAX_TEMP] == 86  # 30 C
+            assert state.attributes[ATTR_TEMPERATURE] == 71  # 21.5 C
+
+            call = asyncio.create_task(_set_temperature(hass, **{ATTR_TEMPERATURE: 72}))
+            await _until(lambda: runtime.command_status == "queued")
+            response = await runtime.async_get_settings_response(requested_at=datetime.now(UTC))
+            assert response["temp"] == 22.0  # 72 F is 22.2 C: the nearest whole-Celsius stop
+            await _confirm_by_monitor(runtime, target_temperature=22.0, mode=NuveMode.HEAT)
+            await call
+            await hass.async_block_till_done()
+            state = hass.states.get(ENTITY_ID)
+            assert state is not None and state.attributes[ATTR_TEMPERATURE] == 72  # 71.6 F
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_us_customary_celsius_thermostat_steps_one_celsius_stop_per_press(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
-        hass, runtime, _ = await _climate(tmp_path, US_CUSTOMARY_SYSTEM, mode_id=AUTO)
+        hass, runtime, _ = await _climate(tmp_path, US_CUSTOMARY_SYSTEM, temperature_unit=0)
+        requests = record_runtime_requests(monkeypatch, runtime)
+        try:
+            # The frontend adds the 1.8 F step to the rounded, displayed stop.
+            for celsius in range(18, 30):
+                shown = round(celsius * 9 / 5 + 32)
+                await _set_temperature(hass, **{ATTR_TEMPERATURE: shown + 1.8})
+            # ...and every whole Fahrenheit value in range maps to whole Celsius.
+            for fahrenheit in range(64, 87):
+                if fahrenheit != 71:  # 71 F is the displayed 21.5 C
+                    await _set_temperature(hass, **{ATTR_TEMPERATURE: fahrenheit})
+            stepped = [changes["temp"] for _, changes in requests[:12]]
+            assert stepped == [float(celsius + 1) for celsius in range(18, 30)]
+            assert all(
+                kind == "settings" and float(changes["temp"]).is_integer()
+                for kind, changes in requests
+            )
+            assert {changes["temp"] for _, changes in requests[12:]} == {
+                float(celsius) for celsius in range(18, 31)
+            }
+            for value in (63, 87):
+                with pytest.raises(ServiceValidationError) as err:
+                    await _set_temperature(hass, **{ATTR_TEMPERATURE: value})
+                assert err.value.translation_key == "temp_out_of_range"
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_metric_fahrenheit_thermostat_uses_the_device_fahrenheit_grid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        hass, runtime, _ = await _climate(tmp_path, METRIC_SYSTEM, temperature_unit=1)
+        requests = record_runtime_requests(monkeypatch, runtime)
+        try:
+            state = hass.states.get(ENTITY_ID)
+            assert state is not None
+            assert state.attributes[ATTR_MIN_TEMP] == 18.3  # 65 F
+            assert state.attributes[ATTR_MAX_TEMP] == 30.0  # 86 F
+            await _set_temperature(hass, **{ATTR_TEMPERATURE: 22})
+            await _set_temperature(hass, **{ATTR_TEMPERATURE: 22.8})
+            assert requests == [
+                ("settings", {"temp": _f_to_c(72)}),  # 22 C is 71.6 F
+                ("settings", {"temp": _f_to_c(73)}),
+            ]
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_displayed_value_is_not_a_silent_success_while_control_is_blocked(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        hass, runtime, _ = await _climate(tmp_path, METRIC_SYSTEM)
+        try:
+            # Ready: re-submitting the displayed value is a quiet no-op.
+            await _set_temperature(hass, **{ATTR_TEMPERATURE: 21.5})
+            assert runtime.command_status == "idle"
+
+            call = asyncio.create_task(_set_temperature(hass, **{ATTR_TEMPERATURE: 22}))
+            await _until(lambda: runtime.command_status == "queued")
+            # The in-flight request is displayed; repeating it must not succeed.
+            with pytest.raises(ServiceValidationError) as err:
+                await _set_temperature(hass, **{ATTR_TEMPERATURE: 22})
+            assert err.value.translation_key == "control_busy"
+            runtime._complete_pending("not_ready")
+            with pytest.raises(ServiceValidationError):
+                await call
+
+            runtime.state = replace(runtime.state, schedule_type=2)
+            with pytest.raises(ServiceValidationError) as err:
+                await _set_temperature(hass, **{ATTR_TEMPERATURE: 21.5})
+            assert err.value.translation_key == "control_not_ready"
+
+            runtime.state = replace(runtime.state, schedule_type=9)
+            runtime.control_enabled = False
+            with pytest.raises(ServiceValidationError) as err:
+                await _set_temperature(hass, **{ATTR_TEMPERATURE: 21.5})
+            assert err.value.translation_key == "control_disabled"
+        finally:
+            await async_stop_hass(hass, runtime)
+
+    asyncio.run(scenario())
+
+
+def test_fahrenheit_auto_range_changes_only_the_moved_bound_end_to_end(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        hass, runtime, _ = await _climate(
+            tmp_path, US_CUSTOMARY_SYSTEM, mode_id=AUTO, temperature_unit=1
+        )
         try:
             state = hass.states.get(ENTITY_ID)
             assert state is not None and state.state == HVACMode.HEAT_COOL
@@ -249,7 +384,12 @@ def test_fahrenheit_auto_range_accepts_every_displayed_stop(
 ) -> None:
     async def scenario() -> None:
         hass, runtime, _ = await _climate(
-            tmp_path, US_CUSTOMARY_SYSTEM, mode_id=AUTO, auto_low=4.0, auto_high=32.0
+            tmp_path,
+            US_CUSTOMARY_SYSTEM,
+            mode_id=AUTO,
+            auto_low=4.0,
+            auto_high=32.0,
+            temperature_unit=1,
         )
         requests = record_runtime_requests(monkeypatch, runtime)
         try:
@@ -282,6 +422,7 @@ def test_fahrenheit_auto_single_bound_keeps_a_device_fahrenheit_float(
             mode_id=AUTO,
             auto_low=_f_to_c(67),
             auto_high=_f_to_c(74),
+            temperature_unit=1,
         )
         requests = record_runtime_requests(monkeypatch, runtime)
         try:

@@ -27,13 +27,23 @@ CONTROL_SAFE_MODES = frozenset({NuveMode.COOL, NuveMode.HEAT, NuveMode.AUTO, Nuv
 _SAFE_MODE_IDS = frozenset(int(mode) for mode in CONTROL_SAFE_MODES)
 
 # The two firmware display grids. The Home QV4 handlers step the active slider by
-# one display degree: whole Celsius, or — with the display in Fahrenheit — whole
-# Fahrenheit, which the firmware writes as its exact canonical-Celsius conversion
-# (74 F as 23.333... C).
+# one display degree of the thermostat's own ``settings.temperatureUnit``: whole
+# Celsius (0), or whole Fahrenheit (1), which the firmware writes as its exact
+# canonical-Celsius conversion (74 F as 23.333... C). The climate entity selects
+# the grid from the device unit, not from Home Assistant's display unit.
 TemperatureGrid = Literal["celsius", "fahrenheit"]
 CELSIUS_GRID: tuple[TemperatureGrid, ...] = ("celsius",)
 FAHRENHEIT_GRID: tuple[TemperatureGrid, ...] = ("fahrenheit",)
 FIRMWARE_GRIDS: tuple[TemperatureGrid, ...] = ("celsius", "fahrenheit")
+DEVICE_UNIT_FAHRENHEIT = 1
+
+
+def device_temperature_grid(temperature_unit: Any) -> tuple[TemperatureGrid, ...]:
+    """Return the firmware slider grid for a device ``settings.temperatureUnit``."""
+
+    return FAHRENHEIT_GRID if temperature_unit == DEVICE_UNIT_FAHRENHEIT else CELSIUS_GRID
+
+
 # Representation error tolerated when matching a grid stop. Home Assistant's own
 # unit conversion divides by 1.8, which is inexact in binary floating point.
 _GRID_TOLERANCE = 1e-7
@@ -78,6 +88,34 @@ def validated_command_celsius(
         None,
     )
     if canonical is None or not minimum <= canonical <= maximum:
+        raise ValueError("invalid command temperature")
+    return canonical
+
+
+def nearest_grid_stop_celsius(
+    value: Any,
+    *,
+    minimum: float,
+    maximum: float,
+    grid: TemperatureGrid,
+) -> float:
+    """Return the nearest canonical-Celsius stop on ``grid`` inside the range.
+
+    Used only when Home Assistant displays a different unit than the device:
+    whole Fahrenheit cannot express a whole-Celsius stop (22 C is 71.6 F) and
+    vice versa, so a displayed value is snapped to the device's own nearest
+    slider stop instead of being rejected. The stop must still lie in range.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("invalid command temperature")
+    temperature = float(value)
+    if not math.isfinite(temperature):
+        raise ValueError("invalid command temperature")
+    display = temperature if grid == "celsius" else temperature * 9.0 / 5.0 + 32.0
+    stop = round(display / TARGET_TEMPERATURE_STEP) * TARGET_TEMPERATURE_STEP
+    canonical = float(stop) if grid == "celsius" else (stop - 32.0) * 5.0 / 9.0
+    if not minimum <= canonical <= maximum:
         raise ValueError("invalid command temperature")
     return canonical
 

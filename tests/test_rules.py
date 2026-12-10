@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import struct
 from datetime import UTC, datetime, timedelta
 
@@ -46,6 +47,34 @@ def test_values_match_recurses_into_nested_sections() -> None:
     assert not values_match(desired, {"backlight": None})
     # Desired keys must be present; extra device keys in actual are allowed.
     assert values_match({"fan": {"mode": 1}}, {"fan": {"mode": 1, "workingPerHour": 30}})
+
+
+def test_values_match_keeps_coarse_tolerance_only_for_monitor_float_fields() -> None:
+    # Monitor float32 temperature/humidity fields keep the 0.02 tolerance.
+    for key in ("temp", "humidity", "auto_temp_low", "auto_temp_high"):
+        assert values_match({key: 22.0}, {key: 22.015})
+    # A one-step HA brightness change (128 -> 129 of 255) is a real change.
+    assert not values_match(
+        {"backlight": {"value": 129 / 255}}, {"backlight": {"value": 128 / 255}}
+    )
+    # A 2 degree hue change (180 -> 182 degrees) is a real change.
+    assert not values_match({"backlight": {"hue": 182 / 360}}, {"backlight": {"hue": 180 / 360}})
+    # 0.50 must never falsely confirm a requested 0.515.
+    assert not values_match({"backlight": {"value": 0.515}}, {"backlight": {"value": 0.50}})
+    assert not values_equivalent({"backlight": {"value": 0.515}}, {"backlight": {"value": 0.50}})
+    # Nested values whose key happens to be "temp" are not monitor fields either.
+    assert not values_match({"vacation": {"temp": 22.0}}, {"vacation": {"temp": 22.01}})
+    # Non-monitor top-level numbers compare at representation precision too.
+    assert not values_match({"co2_id": 1.0}, {"co2_id": 1.01})
+
+
+def test_changed_fields_keeps_small_backlight_changes() -> None:
+    baseline = {"backlight": {"on": True, "hue": 0.5, "value": 128 / 255, "shadeIndex": 5}}
+    brighter = {"backlight": {**baseline["backlight"], "value": 129 / 255}}
+    assert rules.changed_fields(brighter, baseline) == brighter
+    hue = {"backlight": {**baseline["backlight"], "hue": 182 / 360}}
+    assert rules.changed_fields(hue, baseline) == hue
+    assert rules.changed_fields(copy.deepcopy(baseline), baseline) == {}
 
 
 def test_values_match_compares_minute_times_by_identity() -> None:

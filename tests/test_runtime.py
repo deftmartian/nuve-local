@@ -36,6 +36,23 @@ def _settings() -> dict[str, object]:
     return settings_upload("00-000-000000")
 
 
+def _beyond_skew_ago() -> datetime:
+    """Return a server time just beyond the production device-clock skew margin.
+
+    Tests of the queue/delivery boundary itself move that synthetic boundary
+    into the past instead of patching ``MONITOR_FUTURE_SKEW_SECONDS``, so a
+    sample taken "now" is post-boundary at the real 30 s margin.
+    """
+
+    return datetime.now(UTC) - timedelta(seconds=runtime_rules.MONITOR_FUTURE_SKEW_SECONDS + 1)
+
+
+def _age_queue_boundary(runtime: NuveRuntime) -> None:
+    pending = runtime._pending_command
+    assert pending is not None and not pending.delivered
+    pending.queued_at = _beyond_skew_ago()
+
+
 def test_authenticated_contact_and_expiry_notify_subscribers() -> None:
     async def scenario() -> None:
         runtime = NuveRuntime(serial="00-000-000000")
@@ -113,9 +130,8 @@ def test_monitor_updates_merge_without_erasing_prior_fields() -> None:
     asyncio.run(scenario())
 
 
-def test_settings_command_retries_identically_and_waits_for_telemetry(monkeypatch: Any) -> None:
+def test_settings_command_retries_identically_and_waits_for_telemetry() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         original_target = runtime.state.target_temperature
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
@@ -164,11 +180,8 @@ def test_settings_command_retries_identically_and_waits_for_telemetry(monkeypatc
     asyncio.run(scenario())
 
 
-def test_consecutive_settings_commands_keep_full_authority_after_coherent_echo(
-    monkeypatch: Any,
-) -> None:
+def test_consecutive_settings_commands_keep_full_authority_after_coherent_echo() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         prior_upload = runtime.last_settings_upload
 
@@ -214,11 +227,8 @@ def test_consecutive_settings_commands_keep_full_authority_after_coherent_echo(
     asyncio.run(scenario())
 
 
-def test_consecutive_auto_commands_keep_full_authority_after_coherent_echo(
-    monkeypatch: Any,
-) -> None:
+def test_consecutive_auto_commands_keep_full_authority_after_coherent_echo() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         prior_upload = runtime.last_auto_mode_upload
 
@@ -282,11 +292,8 @@ def test_consecutive_auto_commands_keep_full_authority_after_coherent_echo(
     asyncio.run(scenario())
 
 
-def test_same_second_monitor_confirms_after_coherent_post_delivery_echo(
-    monkeypatch: Any,
-) -> None:
+def test_same_second_monitor_confirms_after_coherent_post_delivery_echo() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0)
@@ -331,11 +338,8 @@ def test_same_second_monitor_confirms_after_coherent_post_delivery_echo(
     asyncio.run(scenario())
 
 
-def test_same_second_monitor_without_post_delivery_echo_remains_unconfirmed(
-    monkeypatch: Any,
-) -> None:
+def test_same_second_monitor_without_post_delivery_echo_remains_unconfirmed() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime(timeout=0.01)
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0)
@@ -381,11 +385,8 @@ def test_uncertainty_error_wins_over_generic_readiness_failure() -> None:
     asyncio.run(scenario())
 
 
-def test_post_delivery_settings_echo_with_unrelated_drift_revokes_authority(
-    monkeypatch: Any,
-) -> None:
+def test_post_delivery_settings_echo_with_unrelated_drift_revokes_authority() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0)
@@ -761,14 +762,12 @@ def test_command_boundaries_reject_unproven_fractional_celsius_setpoints() -> No
         validated_auto_changes({"auto_temp_low": 19.5})
 
 
-def test_post_queue_local_settings_change_is_rebased_instead_of_overwritten(
-    monkeypatch: Any,
-) -> None:
+def test_post_queue_local_settings_change_is_rebased_instead_of_overwritten() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0.002)
+        _age_queue_boundary(runtime)
         changed_at = datetime.now(UTC)
 
         await runtime.async_process_monitor_state(
@@ -793,12 +792,12 @@ def test_post_queue_local_settings_change_is_rebased_instead_of_overwritten(
     asyncio.run(scenario())
 
 
-def test_post_queue_matching_monitor_completes_without_delivery(monkeypatch: Any) -> None:
+def test_post_queue_matching_monitor_completes_without_delivery() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0.002)
+        _age_queue_boundary(runtime)
         changed_at = datetime.now(UTC)
 
         await runtime.async_process_monitor_state(
@@ -821,15 +820,15 @@ def test_post_queue_matching_monitor_completes_without_delivery(monkeypatch: Any
     asyncio.run(scenario())
 
 
-def test_post_queue_matching_auto_monitor_completes_without_delivery(monkeypatch: Any) -> None:
+def test_post_queue_matching_auto_monitor_completes_without_delivery() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
         command = asyncio.create_task(
             runtime.async_request_auto_mode_change({"auto_temp_low": 20.0})
         )
         await asyncio.sleep(0.002)
+        _age_queue_boundary(runtime)
         changed_at = datetime.now(UTC)
 
         await runtime.async_process_monitor_state(
@@ -897,11 +896,8 @@ def test_nonzero_queue_skew_barrier_rejects_early_monitor_evidence(
     asyncio.run(scenario())
 
 
-def test_response_sender_disconnect_retains_write_ahead_uncertainty(
-    monkeypatch: Any,
-) -> None:
+def test_response_sender_disconnect_retains_write_ahead_uncertainty() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime(timeout=0.05)
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0)
@@ -941,17 +937,15 @@ def test_response_sender_disconnect_retains_write_ahead_uncertainty(
     asyncio.run(scenario())
 
 
-def test_post_queue_local_auto_change_is_rebased_instead_of_overwritten(
-    monkeypatch: Any,
-) -> None:
+def test_post_queue_local_auto_change_is_rebased_instead_of_overwritten() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
         command = asyncio.create_task(
             runtime.async_request_auto_mode_change({"auto_temp_low": 20.0})
         )
         await asyncio.sleep(0.002)
+        _age_queue_boundary(runtime)
         changed_at = datetime.now(UTC)
 
         await runtime.async_process_monitor_state(
@@ -978,15 +972,12 @@ def test_post_queue_local_auto_change_is_rebased_instead_of_overwritten(
     asyncio.run(scenario())
 
 
-def test_settings_confirmation_preserves_newer_device_state_and_delivery_payload(
-    monkeypatch: Any,
-) -> None:
+def test_settings_confirmation_preserves_newer_device_state_and_delivery_payload() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0)
-        delivered_at = datetime.now(UTC)
+        delivered_at = _beyond_skew_ago()
         first = await runtime.async_get_settings_response(requested_at=delivered_at)
 
         assert runtime.settings_snapshot is not None
@@ -1042,18 +1033,15 @@ def test_settings_confirmation_preserves_newer_device_state_and_delivery_payload
     asyncio.run(scenario())
 
 
-def test_auto_confirmation_preserves_newer_bound_and_immutable_delivery(
-    monkeypatch: Any,
-) -> None:
+def test_auto_confirmation_preserves_newer_bound_and_immutable_delivery() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
         command = asyncio.create_task(
             runtime.async_request_auto_mode_change({"auto_temp_low": 20.0})
         )
         await asyncio.sleep(0)
-        delivered_at = datetime.now(UTC)
+        delivered_at = _beyond_skew_ago()
         first = await runtime.async_get_auto_mode_response(requested_at=delivered_at)
 
         await asyncio.sleep(0.002)
@@ -1666,15 +1654,14 @@ def test_canonical_response_block_reason_is_exact(mutation: Any, reason: str) ->
     asyncio.run(scenario())
 
 
-def test_buffered_monitor_data_cannot_confirm_or_clear_a_delivered_command(
-    monkeypatch: Any,
-) -> None:
+def test_buffered_monitor_data_cannot_confirm_or_clear_a_delivered_command() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime(timeout=0.03)
         task = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
         await asyncio.sleep(0)
-        delivered_at = datetime.now(UTC)
+        delivered_at = _beyond_skew_ago()
+        # Keep the delivery-instant samples below acceptable as non-buffered.
+        runtime.state = replace(runtime.state, sample_time=delivered_at - timedelta(seconds=1))
         await runtime.async_get_settings_response(requested_at=delivered_at)
 
         await runtime.async_process_monitor_state(
@@ -1958,9 +1945,8 @@ def test_persistence_failure_logs_sanitized_root_cause(
     asyncio.run(scenario())
 
 
-def test_auto_command_requires_telemetry_only_for_fields_that_changed(monkeypatch: Any) -> None:
+def test_auto_command_requires_telemetry_only_for_fields_that_changed() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime()
         await runtime.async_get_auto_mode_response(requested_at=datetime.now(UTC))
         await runtime.async_request_auto_mode_change(
@@ -1972,7 +1958,7 @@ def test_auto_command_requires_telemetry_only_for_fields_that_changed(monkeypatc
             runtime.async_request_auto_mode_change({"auto_temp_low": 20.0, "auto_temp_high": 23.0})
         )
         await asyncio.sleep(0)
-        delivered_at = datetime.now(UTC)
+        delivered_at = _beyond_skew_ago()
         response = await runtime.async_get_auto_mode_response(requested_at=delivered_at)
         assert response["auto_temp_low"] == 20.0
         assert response["auto_temp_high"] == 23.0
@@ -2198,9 +2184,8 @@ def test_automatic_baseline_capture_arms_once_when_all_gates_become_ready() -> N
     asyncio.run(scenario())
 
 
-def test_pre_delivery_monitor_cannot_confirm_streamed_command(monkeypatch: Any) -> None:
+def test_pre_delivery_monitor_cannot_confirm_streamed_command() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         runtime = await ready_runtime(timeout=0.5)
         persisted = attach_memory_persistence(runtime)
         sender_started = asyncio.Event()
@@ -2243,7 +2228,21 @@ def test_pre_delivery_monitor_cannot_confirm_streamed_command(monkeypatch: Any) 
         assert sent == [response]
         assert persisted[-1]["uncertain_command"]["delivered_at"] is not None
         assert not command.done()
+        pending = runtime._pending_command
+        assert pending is not None
+        # The buffered record was received before delivery: it is never kept
+        # as same-second evidence, so a later coherent echo alone cannot
+        # combine with it to confirm the command.
+        assert pending.matching_monitor_received_at is None
+        await asyncio.sleep(0.002)
+        echo = copy.deepcopy(runtime.settings_snapshot)
+        assert echo is not None
+        echo["temp"] = 22.0
+        accept_settings_snapshot(runtime, echo, received_at=datetime.now(UTC))
+        assert not command.done()
 
+        # A matching monitor received after the echo, at the production skew,
+        # does confirm it.
         await asyncio.sleep(0.002)
         confirmed_at = datetime.now(UTC)
         await runtime.async_process_monitor_state(

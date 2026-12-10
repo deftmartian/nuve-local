@@ -29,6 +29,10 @@ class PendingCommand:
     delivered: bool = False
     delivered_at: datetime | None = None
     coherent_echo_received_at: datetime | None = None
+    # Server receipt of a monitor record that matched ``desired`` from the
+    # delivery second onward but arrived before any coherent echo. Combined with
+    # a later coherent echo it confirms, so either arrival order works.
+    matching_monitor_received_at: datetime | None = None
 
 
 @dataclass(slots=True)

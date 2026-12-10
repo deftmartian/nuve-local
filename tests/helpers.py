@@ -54,7 +54,9 @@ def accept_partial_settings(
     """Accept a partial upload through the same prepare-then-commit path the listener uses."""
 
     revision, _, full = runtime.prepare_partial_settings(section, snapshot, received_at=received_at)
-    return runtime.async_accept_partial_settings(full, prepared_revision=revision)
+    return runtime.async_accept_partial_settings(
+        full, prepared_revision=revision, received_at=received_at
+    )
 
 
 async def ready_runtime(
@@ -66,6 +68,7 @@ async def ready_runtime(
     mode_id: int = 2,
     auto_low: float = 19.0,
     auto_high: float = 23.0,
+    temperature_unit: int = 0,
 ) -> NuveRuntime:
     """Return a control-ready runtime built entirely through the listener's prepared paths."""
 
@@ -87,6 +90,9 @@ async def ready_runtime(
     now = datetime.now(UTC)
     upload = settings_upload(runtime.serial, firmware_version=firmware_version)
     upload["mode_id"] = mode_id
+    device_settings = upload["settings"]
+    assert isinstance(device_settings, dict)
+    device_settings["temperatureUnit"] = temperature_unit
     accept_settings_snapshot(runtime, upload, received_at=now)
     accept_auto_mode_snapshot(
         runtime,

@@ -128,8 +128,13 @@ DEVICE_TEMPERATURE_REPRESENTATION_TOLERANCE = 1e-6
 MIN_DEVICE_TEMPERATURE = (39.0 - 32.0) * 5.0 / 9.0 - DEVICE_TEMPERATURE_REPRESENTATION_TOLERANCE
 MAX_DEVICE_TEMPERATURE = 33.0
 # The exact Home QV4 handlers increment/decrement the active setpoint slider by
-# one display unit. HA-originated canonical-Celsius commands remain restricted to
-# the live-proven whole-degree grid; device-originated values remain unquantized.
+# one display unit of the thermostat's own settings.temperatureUnit. HA-originated
+# canonical-Celsius commands follow that device grid: whole Celsius when the
+# device shows Celsius (0, the live-proven grid), and the exact Celsius conversion
+# of whole Fahrenheit when it shows Fahrenheit (1, e.g. 74 F as 23.333... C).
+# Home Assistant's own display unit only changes presentation: a value submitted
+# in the other unit snaps to the device's nearest in-range stop. Device-originated
+# values remain unquantized.
 TARGET_TEMPERATURE_STEP = 1.0
 FAN_MODE_IDS = frozenset({0, 1, 2})
 MIN_FAN_WORKING_PER_HOUR = 10

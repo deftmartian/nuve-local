@@ -452,3 +452,76 @@ def test_load_retains_valid_empty_envelope_and_latches_previous_recovery(
     import asyncio
 
     asyncio.run(scenario())
+
+
+def _corrupt_second_envelope() -> tuple[dict[str, Any], dict[str, Any]]:
+    saved_at = datetime(2026, 8, 9, 6, 0, tzinfo=UTC)
+    first = _build_storage_envelope(_data(), serial=SERIAL, previous=None, saved_at=saved_at)
+    second_data = _data()
+    second_data["settings"]["temp"] = 22.0
+    second = _build_storage_envelope(
+        second_data, serial=SERIAL, previous=first, saved_at=saved_at + timedelta(minutes=1)
+    )
+    second["settings"]["temp"] = 30.0
+    return first, second
+
+
+def test_resealed_recovery_carries_a_durable_resync_marker(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        _first, second = _corrupt_second_envelope()
+        underlying = _UnderlyingStore(tmp_path / "recovered.json")
+        underlying.persisted = second
+        restored = await _baseline_store(underlying).async_load(serial=SERIAL)
+        assert restored["recovered_from_previous"] is True
+        assert restored["recovery_resync_required"] is True
+        resealed = underlying.persisted
+        assert resealed is not None and resealed["recovery_resync_required"] is True
+
+        # The resealed (writable) session restores the marker, not the latch.
+        again = await _baseline_store(underlying).async_load(serial=SERIAL)
+        assert "recovered_from_previous" not in again
+        assert again["recovery_resync_required"] is True
+
+        # Clearing it is an ordinary durable save without the key.
+        store = _baseline_store(underlying)
+        await store.async_load(serial=SERIAL)
+        cleared = {key: value for key, value in again.items() if key != "recovery_resync_required"}
+        await store.async_save(cleared)
+        final = await _baseline_store(underlying).async_load(serial=SERIAL)
+        assert "recovery_resync_required" not in final
+
+    import asyncio
+
+    asyncio.run(scenario())
+
+
+def test_stored_recovery_marker_must_be_true() -> None:
+    envelope = _build_storage_envelope(
+        {**_data(), "recovery_resync_required": False},
+        serial=SERIAL,
+        previous=None,
+        saved_at=datetime(2026, 8, 9, 6, 0, tzinfo=UTC),
+    )
+    with pytest.raises(NuveProtocolError, match="recovery marker"):
+        validate_stored_baselines(envelope, serial=SERIAL)
+
+
+class _ExplodingSaveStore(_UnderlyingStore):
+    async def async_save(self, data: dict[str, Any]) -> None:
+        raise RuntimeError("synthetic unexpected reseal failure")
+
+
+def test_unexpected_reseal_error_degrades_to_read_only_recovery(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        _first, second = _corrupt_second_envelope()
+        underlying = _ExplodingSaveStore(tmp_path / "exploding.json")
+        underlying.persisted = copy.deepcopy(second)
+        restored = await _baseline_store(underlying).async_load(serial=SERIAL)
+        # Setup continues on the recovered copy, latched read-only for this session.
+        assert restored["recovered_from_previous"] is True
+        assert restored["settings"]["temp"] == 21.5
+        assert underlying.persisted == second
+
+    import asyncio
+
+    asyncio.run(scenario())

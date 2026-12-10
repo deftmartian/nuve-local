@@ -662,11 +662,15 @@ class NuveApiServer:
         return web.json_response(_devapi_success_payload({}))
 
     async def _recovery_image(self, request: web.Request) -> web.Response:
-        """Acknowledge and discard startup recovery-image reports to stop 10 s retries."""
+        """Acknowledge and discard startup recovery-image reports to stop 10 s retries.
 
-        body = await self._json_object(request)
-        if not isinstance(body.get("files"), list):
-            raise web.HTTPBadRequest(text="recovery-image report is missing files")
+        The firmware retries this report every 10 s without a cap until it is
+        acknowledged, and nothing in it is retained. Any authenticated JSON
+        object is therefore acknowledged, whatever its shape; only a body that
+        is not a JSON object at all is rejected.
+        """
+
+        await self._json_object(request)
         _LOGGER.debug("Acknowledged and discarded Nuve recovery-image report")
         return web.json_response(_devapi_success_payload({}))
 

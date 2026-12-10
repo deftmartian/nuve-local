@@ -13,7 +13,6 @@ from typing import Any, cast
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-import custom_components.nuve_local.runtime.rules as runtime_rules
 import custom_components.nuve_local.server as server_module
 from custom_components.nuve_local.auth import token_sha256
 from custom_components.nuve_local.commissioning import new_pairing_deadline
@@ -34,7 +33,11 @@ from custom_components.nuve_local.const import (
     UNKNOWN_ENDPOINT_OVERFLOW_PATH,
 )
 from custom_components.nuve_local.contractor import contractor_logo_signature
-from custom_components.nuve_local.errors import CommandOutcomeUncertainError, ControlNotReadyError
+from custom_components.nuve_local.errors import (
+    CommandOutcomeUncertainError,
+    ControlNotReadyError,
+    RuntimeStoppedError,
+)
 from custom_components.nuve_local.models import NuveMode, NuveState, NuveSystemType
 from custom_components.nuve_local.runtime import NuveRuntime
 from custom_components.nuve_local.server import NuveApiServer
@@ -180,6 +183,26 @@ class FinalBoundaryFailingStore:
         uncertainty = data.get("uncertain_command")
         if isinstance(uncertainty, dict) and uncertainty.get("delivered_at") is not None:
             raise OSError("synthetic final-boundary persistence failure")
+        self.saved.append(data)
+
+
+@dataclass
+class StalledFinalBoundaryStore:
+    """Persist write-ahead state, then stall the post-send delivery boundary."""
+
+    saved: list[dict[str, Any]] = field(default_factory=list)
+    release: asyncio.Event | None = None
+    stalled: bool = False
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        uncertainty = data.get("uncertain_command")
+        if (
+            self.release is not None
+            and isinstance(uncertainty, dict)
+            and uncertainty.get("delivered_at") is not None
+        ):
+            self.stalled = True
+            await self.release.wait()
         self.saved.append(data)
 
 
@@ -647,7 +670,7 @@ def test_monitor_event_upload_is_validated_and_discarded() -> None:
     asyncio.run(scenario())
 
 
-def test_recovery_image_report_is_validated_and_discarded(
+def test_recovery_image_report_acknowledges_any_json_object_and_discards_it(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def scenario() -> None:
@@ -670,13 +693,29 @@ def test_recovery_image_report_is_validated_and_discarded(
             )
             assert missing_sn.status == 404
 
-            malformed = await client.post(
+            not_an_object = await client.post(
                 f"/api/device/recovery-image?sn={SERIAL}",
                 headers=HEADERS,
-                json={"unexpected": True},
+                json=payload["files"],
             )
-            assert malformed.status == 400
+            assert not_an_object.status == 400
             assert CONF_TOKEN_SHA256 not in entry.data
+
+            # An unexpected object shape is still acknowledged: rejecting it
+            # would restart the firmware's uncapped 10 s retry loop.
+            for unexpected in ({"unexpected": True}, {"files": "boot.gz"}, {}):
+                acknowledged = await client.post(
+                    f"/api/device/recovery-image?sn={SERIAL}",
+                    headers=HEADERS,
+                    json=unexpected,
+                )
+                assert acknowledged.status == 200
+                assert await acknowledged.json() == {
+                    "success": True,
+                    "status": "ok",
+                    "data": {},
+                }
+            assert CONF_TOKEN_SHA256 in entry.data
 
             accepted = await client.post(
                 f"/api/device/recovery-image?sn={SERIAL}",
@@ -693,7 +732,7 @@ def test_recovery_image_report_is_validated_and_discarded(
             assert runtime.has_settings_baseline is False
             assert runtime.state.records_received == 0
             assert runtime.state.current_temperature is None
-            assert runtime.endpoint_counts["POST /api/device/recovery-image"] == 3
+            assert runtime.endpoint_counts["POST /api/device/recovery-image"] == 6
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -705,8 +744,8 @@ def test_recovery_image_report_is_validated_and_discarded(
     matching = [
         record for record in server_records if "recovery-image report" in record.getMessage()
     ]
-    assert len(matching) == 1
-    assert matching[0].levelno == logging.DEBUG
+    assert len(matching) == 4
+    assert all(record.levelno == logging.DEBUG for record in matching)
     assert "boot.gz" not in caplog.text
     assert "deadbeef" not in caplog.text
     assert "10800310" not in caplog.text
@@ -903,9 +942,8 @@ def test_current_sensor_ack_uses_firmware_reply_types() -> None:
     asyncio.run(scenario())
 
 
-def test_real_http_command_delivery_journals_then_confirms(monkeypatch: Any) -> None:
+def test_real_http_command_delivery_journals_then_confirms() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         store = FakeBaselineStore()
         server, runtime, entry = _server(baseline_store=store)
         entry.data[CONF_TOKEN_SHA256] = token_sha256(TOKEN)
@@ -959,6 +997,8 @@ def test_real_http_command_delivery_journals_then_confirms(monkeypatch: Any) -> 
             assert runtime.uncertain_command is not None
             assert runtime.uncertain_command.revision == body["setting"]["last_update"]
 
+            # Production 30 s skew: the delivery-second monitor record arrives
+            # first and the firmware's coherent full upload completes the proof.
             await asyncio.sleep(0.002)
             confirmed_at = datetime.now(UTC)
             await runtime.async_process_monitor_state(
@@ -970,9 +1010,16 @@ def test_real_http_command_delivery_journals_then_confirms(monkeypatch: Any) -> 
                     records_received=1,
                 )
             )
+            assert not command.done()
+            echo = _settings_upload()
+            echo["temp"] = 22.0
+            uploaded = await client.post("/api/sync/update", headers=HEADERS, json=echo)
+            assert uploaded.status == 200
             await command
             assert runtime.uncertain_command is None
+            assert "uncertain_command" not in store.saved[-1]
             assert runtime.live_data_command_time == body["setting"]["last_update"]
+            assert store.saved[-1]["live_data_command_time"] == body["setting"]["last_update"]
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -1316,11 +1363,8 @@ def test_real_http_backlight_command_preserves_hvac_and_confirms_after_persisten
     asyncio.run(scenario())
 
 
-def test_real_http_final_boundary_failure_returns_sent_body_and_latches_control(
-    monkeypatch: Any,
-) -> None:
+def test_real_http_final_boundary_failure_returns_sent_body_and_latches_control() -> None:
     async def scenario() -> None:
-        monkeypatch.setattr(runtime_rules, "MONITOR_FUTURE_SKEW_SECONDS", 0)
         store = FinalBoundaryFailingStore()
         server, runtime, entry = _server(baseline_store=store)
         entry.data[CONF_TOKEN_SHA256] = token_sha256(TOKEN)
@@ -1736,6 +1780,71 @@ def test_handler_timeout_returns_service_unavailable(monkeypatch: Any) -> None:
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
+
+
+def test_handler_timeout_after_a_sent_command_body_keeps_that_response(
+    monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(server_module, "REQUEST_TIMEOUT_SECONDS", 0.05)
+
+    async def scenario() -> None:
+        store = StalledFinalBoundaryStore()
+        server, runtime, entry = _server(baseline_store=store)
+        _paired(server, runtime, entry)
+        now = datetime.now(UTC)
+        accept_settings_snapshot(runtime, _settings_upload(), received_at=now)
+        accept_auto_mode_snapshot(
+            runtime,
+            {"auto_temp_low": 19.0, "auto_temp_high": 23.0, "is_active": False, "mode": "heating"},
+            received_at=now,
+        )
+        runtime.async_set_outdoor_temperature(10.0, "Test outdoor", observed_at=now)
+        await runtime.async_process_monitor_state(
+            NuveState(
+                available=True,
+                last_seen=now,
+                sample_time=now,
+                monitor_is_sync=True,
+                current_temperature=21.0,
+                target_temperature=21.5,
+                target_humidity=40.0,
+                auto_temperature_low=19.0,
+                auto_temperature_high=23.0,
+                system_type=NuveSystemType.HEAT_PUMP,
+                mode=NuveMode.HEAT,
+                schedule_type=9,
+                records_received=1,
+            )
+        )
+        runtime.control_enabled = True
+
+        async with TestClient(TestServer(server._create_app())) as client:
+            await client.get(f"/api/sync/getSettings?sn={SERIAL}", headers=HEADERS)
+            store.release = asyncio.Event()
+            command = asyncio.create_task(runtime.async_request_settings_change({"temp": 22.0}))
+            await asyncio.sleep(0)
+            # The body is written before the final boundary write stalls past
+            # the request timeout: the client receives the command, not a 503.
+            delivered = await client.get(f"/api/sync/getSettings?sn={SERIAL}", headers=HEADERS)
+            assert delivered.status == 200
+            assert (await delivered.json())["data"]["temp"] == 22.0
+            assert store.stalled is True
+            await asyncio.sleep(0.1)
+            store.release.set()
+            for _ in range(40):
+                if store.saved and store.saved[-1]["uncertain_command"]["delivered_at"]:
+                    break
+                await asyncio.sleep(0.005)
+            # The runtime's own cancellation handling still made the boundary durable.
+            assert store.saved[-1]["uncertain_command"]["delivered_at"] is not None
+            assert not command.done()
+        await runtime.async_shutdown()
+        with pytest.raises(RuntimeStoppedError):
+            await command
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.nuve_local.server"):
+        asyncio.run(scenario())
+    assert "timed out" not in caplog.text
 
 
 def test_pairing_log_does_not_contain_the_serial(caplog: pytest.LogCaptureFixture) -> None:

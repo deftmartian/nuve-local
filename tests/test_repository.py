@@ -83,7 +83,8 @@ def _raised_translation_keys() -> dict[str, set[str]]:
     Literal ``translation_key="..."`` arguments of HA error constructors are
     collected directly. Keys routed through a helper are collected too: the
     first argument of ``_validation_error(...)``, ``invalid_translation_key``
-    on entity descriptions, and the string constants of the ``_CONTROL_ERRORS``
+    on entity descriptions, the climate validators' ``error_key`` argument,
+    and the string constants of the ``_CONTROL_ERRORS``
     table and its ``control_failed`` fallback.
     """
 
@@ -97,9 +98,12 @@ def _raised_translation_keys() -> dict[str, set[str]]:
                 for keyword in node.keywords:
                     if not isinstance(keyword.value, ast.Constant):
                         continue
-                    if (keyword.arg == "translation_key" and name in _HA_ERRORS) or (
+                    if (
+                        (keyword.arg == "translation_key" and name in _HA_ERRORS)
                         # Entity descriptions carry the key their error raises.
-                        keyword.arg == "invalid_translation_key"
+                        or keyword.arg == "invalid_translation_key"
+                        # Climate validators forward the key to _validation_error.
+                        or keyword.arg == "error_key"
                     ):
                         found.add(keyword.value.value)
                 if name == "_validation_error" and node.args:

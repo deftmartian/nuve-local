@@ -121,6 +121,7 @@ class RuntimeMonitor(RuntimeSnapshots):
                 delivered=pending.delivered,
                 delivered_at=pending.delivered_at,
                 coherent_echo_received_at=pending.coherent_echo_received_at,
+                matching_monitor_received_at=pending.matching_monitor_received_at,
             )
         return shadow, dummy_future
 
@@ -149,6 +150,8 @@ class RuntimeMonitor(RuntimeSnapshots):
         self.live_data_command_time = shadow.live_data_command_time
         self.uncertain_command = copy.deepcopy(shadow.uncertain_command)
         self.authoritative_control_monitor_seen = shadow.authoritative_control_monitor_seen
+        self.recovery_resync_required = shadow.recovery_resync_required
+        self._recovery_full_monitor_seen = shadow._recovery_full_monitor_seen
         self.current_temperature_observed_at = shadow.current_temperature_observed_at
         self.current_temperature_source = shadow.current_temperature_source
 
@@ -160,6 +163,9 @@ class RuntimeMonitor(RuntimeSnapshots):
                 real_pending.revision = shadow_pending.revision
                 real_pending.delivered = shadow_pending.delivered
                 real_pending.delivered_at = shadow_pending.delivered_at
+                real_pending.matching_monitor_received_at = (
+                    shadow_pending.matching_monitor_received_at
+                )
 
         self._notify_listeners()
         if (
@@ -230,9 +236,11 @@ class RuntimeMonitor(RuntimeSnapshots):
     ) -> tuple[dict[str, Any], bool]:
         """Build a full or incremental monitor merge without mutating state.
 
-        ``observed_at`` is the sample projected onto the server clock, the same
-        domain as the settings and current-sensor receipt times it is ordered
-        against.
+        ``observed_at`` is the sample time clamped to its server receipt time
+        (``monitor_observed_at``). It is ordered against settings and
+        current-sensor receipt times; a device clock running ahead cannot make
+        it look newer, while one running behind makes it look older, which only
+        ever preserves a newer observation instead of overwriting it.
         """
 
         current = self.state
@@ -287,6 +295,8 @@ class RuntimeMonitor(RuntimeSnapshots):
             and valid_auto_pair(state.auto_temperature_low, state.auto_temperature_high)
             and state.system_type in SYSTEM_TYPE_NAMES
         )
+        if self.authoritative_control_monitor_seen:
+            self._note_recovery_full_monitor()
 
     def _merge_monitor_into_baselines(
         self, state: NuveState, *, sample_time: datetime, observed_at: datetime
@@ -294,8 +304,10 @@ class RuntimeMonitor(RuntimeSnapshots):
         """Keep future whole-snapshot writes aligned with device-local changes.
 
         A monitor sample that may predate the latest accepted upload of a family
-        (compared on the server clock, under the transaction lock) is telemetry
-        only: it must not roll that newer uploaded baseline back.
+        (its receipt-clamped time compared with the upload's server receipt,
+        under the transaction lock) is telemetry only: it must not roll that
+        newer uploaded baseline back. A device clock running behind the server
+        errs toward this telemetry-only case, never toward a rollback.
         """
 
         seen_at = sample_time

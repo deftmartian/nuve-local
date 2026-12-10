@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -120,11 +121,33 @@ def test_decode_monitor_payload_folds_incremental_records() -> None:
     assert state.last_seen == received_at
     assert state.records_received == 2
 
+    # The runtime path: the same envelope stays two causally separate records.
+    full, sparse = decode_monitor_records(payload, received_at=received_at)
+    assert full.monitor_is_sync is True
+    assert full.sample_time == datetime.fromtimestamp(1_786_237_105, tz=UTC)
+    assert full.target_temperature == 21.0
+    assert full.current_humidity == 53.0
+    assert full.fan_active is True
+    assert full.online is None
+    assert full.records_received == 1
+    assert full.last_seen == received_at
+    assert sparse.monitor_is_sync is False
+    assert sparse.sample_time == datetime.fromtimestamp(1_786_237_106, tz=UTC)
+    assert sparse.current_humidity == 54.0
+    assert sparse.online is True
+    # A sparse record carries only its own fields, never the full record's.
+    assert sparse.target_temperature is None
+    assert sparse.auto_temperature_low is None
+    assert sparse.fan_active is None
+    assert sparse.records_received == 1
+    assert sparse.last_seen == received_at
+
 
 @pytest.mark.parametrize("payload", [b"", b"\x0a\x05\x08", b"\x0b"])
-def test_decode_monitor_payload_rejects_malformed_payload(payload: bytes) -> None:
+@pytest.mark.parametrize("decode", [decode_monitor_records, decode_monitor_payload])
+def test_decode_monitor_rejects_malformed_payload(payload: bytes, decode: Any) -> None:
     with pytest.raises(ProtobufDecodeError):
-        decode_monitor_payload(payload, received_at=datetime.now(UTC))
+        decode(payload, received_at=datetime.now(UTC))
 
 
 def test_out_of_range_promoted_value_is_dropped() -> None:

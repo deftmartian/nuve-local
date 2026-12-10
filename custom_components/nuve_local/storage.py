@@ -65,6 +65,7 @@ class StoredBaselines(TypedDict, total=False):
     uncertain_command: dict[str, Any]
     recovered_from_previous: bool
     persistence_fault: bool
+    recovery_resync_required: bool
 
 
 class NuveBaselineStore:
@@ -146,7 +147,10 @@ class NuveBaselineStore:
         session stays read-only, because the lost write could have journaled a
         command; the next reload starts from the resealed copy. Revision floors
         are raised to the recovery time so any revision issued by the lost
-        write is superseded rather than reused.
+        write is superseded rather than reused. The resealed copy also carries
+        ``recovery_resync_required``: the lost write may have held newer device
+        state, so the next session keeps control closed until it accepts a
+        fresh complete Settings upload and a full monitor snapshot.
         """
 
         data = {
@@ -160,9 +164,14 @@ class NuveBaselineStore:
             floor = max(current, recovery_floor) if isinstance(current, str) else recovery_floor
             data[key] = floor
             restored[key] = floor  # type: ignore[literal-required]
+        data["recovery_resync_required"] = True
+        restored["recovery_resync_required"] = True
         try:
             await self.async_save(data)
-        except (NuveProtocolError, HomeAssistantError, OSError) as err:
+        except Exception as err:
+            # Setup must degrade, never fail: this session is already latched
+            # read-only by the recovery itself, and any reseal failure (even an
+            # unexpected one) only means the next reload recovers again.
             _LOGGER.error(
                 "Nuve recovered baselines could not be resealed (%s); the next reload "
                 "will recover again",
@@ -263,6 +272,12 @@ def _validate_runtime_metadata(raw: dict[str, Any]) -> StoredBaselines:
             raise NuveProtocolError(f"stored {key} is invalid")
         parse_revision(value)
         restored[key] = value  # type: ignore[literal-required]
+
+    recovery_marker = raw.get("recovery_resync_required")
+    if recovery_marker is not None:
+        if recovery_marker is not True:
+            raise NuveProtocolError("stored recovery marker is invalid")
+        restored["recovery_resync_required"] = True
 
     settings_revision = raw.get("settings_revision")
     settings_floor = raw.get("settings_revision_floor")
