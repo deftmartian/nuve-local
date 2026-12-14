@@ -238,7 +238,7 @@ def register_outdoor_updates(
 
 
 class ForecastRefresh:
-    """Bound, coalesced daily-forecast projection owned by one config entry."""
+    """Bound, coalesced forecast projection owned by one config entry."""
 
     def __init__(
         self,
@@ -275,7 +275,7 @@ class ForecastRefresh:
                 self._hass,
                 refresh_forecast_from_source,
                 timedelta(minutes=FORECAST_REFRESH_MINUTES),
-                name="Nuve Local daily forecast refresh",
+                name="Nuve Local forecast refresh",
             )
         )
 
@@ -289,7 +289,7 @@ class ForecastRefresh:
             return
         self._task = self._hass.async_create_task(
             self._run_until_quiet(),
-            "Refresh Nuve Local daily forecast after source update",
+            "Refresh Nuve Local forecast after source update",
         )
 
     async def _run_until_quiet(self) -> None:

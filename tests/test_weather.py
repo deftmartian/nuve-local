@@ -617,3 +617,16 @@ def test_malformed_forecast_stamps_and_rows_are_skipped() -> None:
     cards = firmware_forecast_payload({"list": ["not-a-row", {"temp": None}]})["list"]
     assert cards[:2] == ["not-a-row", {"temp": None}]
     assert cards[2:] == [RESET_ROW] * 6
+
+
+def test_twice_daily_unusable_period_does_not_hide_a_later_usable_one() -> None:
+    periods = [
+        _period("2026-08-10T12:00:00-03:00", True, None),
+        _period("2026-08-10T13:00:00-03:00", True, 21.0, "sunny"),
+        _period("2026-08-10T18:00:00-03:00", False, "cold"),
+        _period("2026-08-10T19:00:00-03:00", False, None, templow=11.0),
+    ]
+
+    projection = build_forecast(periods, forecast_type="twice_daily", **HALIFAX)
+
+    assert _bounds(projection) == [("2026-08-10", 11.0, 21.0)]

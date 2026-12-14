@@ -105,7 +105,7 @@
         "title": "Weather sources",
         "data": {
           "outdoor_temperature_entity": "Outdoor temperature sensor",
-          "weather_entity": "Weather entity for current conditions and daily forecast"
+          "weather_entity": "Weather entity for current conditions and forecast"
         }
       },
       "contractor": {

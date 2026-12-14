@@ -279,14 +279,27 @@ def _daily_days(forecasts: list[Any], context: _ForecastContext) -> list[Forecas
     return [days[item] for item in sorted(days)]
 
 
+def _period_value(item: dict[str, Any], unit: Any) -> float | None:
+    """Return a twice-daily period's bound: a night's templow, else its temperature."""
+
+    if item["is_daytime"] is False:
+        night_low = _temperature_c(item.get("templow"), unit)
+        if night_low is not None:
+            return night_low
+    return _temperature_c(item.get("temperature"), unit)
+
+
 def _twice_daily_periods(
-    forecasts: list[Any], zone: ZoneInfo
+    forecasts: list[Any], zone: ZoneInfo, unit: Any
 ) -> dict[tuple[date, bool], dict[str, Any]]:
-    """Return the first day and night period for each local date they belong to."""
+    """Return the first usable day and night period for each local date they belong to."""
 
     stamped: list[tuple[date, time | None, bool, dict[str, Any]]] = []
     for item in forecasts:
         if not isinstance(item, dict) or not isinstance(item.get("is_daytime"), bool):
+            continue
+        # An unusable period must not hide a later usable one for the same slot.
+        if _period_value(item, unit) is None:
             continue
         stamp = _local_forecast_stamp(item.get("datetime"), zone)
         if stamp is not None:
@@ -316,8 +329,8 @@ def _twice_daily_periods(
 def _twice_daily_days(forecasts: list[Any], context: _ForecastContext) -> list[ForecastDay]:
     """Assemble each local date from its own day and night periods."""
 
-    periods = _twice_daily_periods(forecasts, context.zone)
     unit = context.temperature_unit
+    periods = _twice_daily_periods(forecasts, context.zone, unit)
     days: list[ForecastDay] = []
     for forecast_date in sorted({owner for owner, _ in periods}):
         if forecast_date < context.today:
@@ -327,13 +340,11 @@ def _twice_daily_days(forecasts: list[Any], context: _ForecastContext) -> list[F
         day_value = night_value = None
         weather = humidity = None
         if night_period is not None:
-            night_value = _temperature_c(night_period.get("templow"), unit)
-            if night_value is None:
-                night_value = _temperature_c(night_period.get("temperature"), unit)
+            night_value = _period_value(night_period, unit)
             weather = condition_weather(night_period.get("condition"), False)
             humidity = _humidity(night_period)
         if day_period is not None:
-            day_value = _temperature_c(day_period.get("temperature"), unit)
+            day_value = _period_value(day_period, unit)
             # The daytime condition and humidity describe the date when present.
             weather = condition_weather(day_period.get("condition"), True) or weather
             day_humidity = _humidity(day_period)

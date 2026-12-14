@@ -137,27 +137,31 @@ def _finite_number(value: Any) -> TypeGuard[int | float]:
 def _forecast_today_bounds(
     forecast: Any, *, zone: ZoneInfo | None, now: datetime
 ) -> tuple[float, float] | None:
-    """Return today's forecast min/max when the first row is dated today."""
+    """Return the low/high of the forecast row dated local today, if any.
+
+    Today is usually the first row, but between local midnight and the next
+    refresh the first row is yesterday's, so every row is checked.
+    """
 
     rows = forecast.get("list") if isinstance(forecast, dict) else None
-    first = rows[0] if isinstance(rows, list) and rows else None
-    if not isinstance(first, dict) or zone is None:
+    if not isinstance(rows, list) or zone is None:
         return None
-    row_temp = first.get("temp")
-    row_timestamp = first.get("dt")
-    try:
-        row_is_today = (
-            _finite_number(row_timestamp)
-            and datetime.fromtimestamp(row_timestamp, UTC).astimezone(zone).date()
-            == now.astimezone(zone).date()
-        )
-    except OSError, OverflowError, ValueError:
+    today = now.astimezone(zone).date()
+    for row in rows:
+        if not isinstance(row, dict) or not _finite_number(row_timestamp := row.get("dt")):
+            continue
+        try:
+            row_date = datetime.fromtimestamp(row_timestamp, UTC).astimezone(zone).date()
+        except OSError, OverflowError, ValueError:
+            continue
+        if row_date != today:
+            continue
+        row_temp = row.get("temp")
+        low = row_temp.get("min") if isinstance(row_temp, dict) else None
+        high = row_temp.get("max") if isinstance(row_temp, dict) else None
+        if _finite_number(low) and _finite_number(high):
+            return float(min(low, high)), float(max(low, high))
         return None
-    if not row_is_today or not isinstance(row_temp, dict):
-        return None
-    low, high = row_temp.get("min"), row_temp.get("max")
-    if _finite_number(low) and _finite_number(high):
-        return float(low), float(high)
     return None
 
 
@@ -856,7 +860,7 @@ class NuveApiServer:
         minimum = maximum = temperature_c
         bounds = (
             _forecast_today_bounds(self._runtime.forecast_payload, zone=zone, now=now)
-            if self._runtime.forecast_healthy
+            if self._runtime.forecast_servable
             else None
         )
         if bounds is not None:
@@ -907,7 +911,8 @@ class NuveApiServer:
             payload = firmware_forecast_payload(payload)
         else:
             payload = firmware_empty_forecast_payload()
-        return web.json_response(_devapi_success_payload(copy.deepcopy(payload)))
+        # Both projections above return fresh copies of the cache.
+        return web.json_response(_devapi_success_payload(payload))
 
     async def _unknown(self, request: web.Request) -> web.Response:
         if request.method == "GET" and request.path == "/api/sync/client":

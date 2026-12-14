@@ -2246,6 +2246,15 @@ def test_forecast_waits_for_the_first_refresh_and_survives_a_brief_outage() -> N
             assert rows[0]["temp"] == {"day": 24.0, "min": 24.0, "max": 17.0}
             assert rows[1:] == [RESET_ROW] * 7
 
+            # Today's bounds on the current-weather screen survive the outage too.
+            runtime.async_set_outdoor_temperature(20.0, "Garden", observed_at=datetime.now(UTC))
+            today = {**row, "dt": int(datetime.now(UTC).timestamp())}
+            runtime.async_set_forecast({"list": [today]}, status="ok")
+            runtime.async_set_forecast(None, status="source_error")
+            current = await client.get(f"/api/weather-current?sn={SERIAL}", headers=HEADERS)
+            main = (await current.json())["data"]["main"]
+            assert (main["temp_min"], main["temp_max"]) == (17.0, 24.0)
+
             runtime._forecast.fetched_at = datetime.now(UTC) - timedelta(hours=7)
             data = (await (await client.get(url, headers=HEADERS)).json())["data"]
             assert data == {"list": [RESET_ROW] * 8}
@@ -2579,3 +2588,14 @@ def test_quiet_unsupported_endpoints_are_get_only(
     assert [(record.levelno, record.getMessage()) for record in server_records] == [
         (logging.WARNING, f"Nuve thermostat requested unsupported endpoint POST {path}")
     ]
+
+
+def test_forecast_bounds_find_today_after_midnight_and_order_the_pair() -> None:
+    yesterday = _forecast_row(dt=int(_LOCAL_MIDNIGHT.timestamp()) - 3600, temp={"min": 0, "max": 1})
+    today = _forecast_row(temp={"min": 9.0, "max": 3.0})
+
+    # Between midnight and the next refresh, today is the second row.
+    assert _today_bounds({"list": ["junk", {"dt": 1e20}, yesterday, today]}) == (3.0, 9.0)
+    # A today row with unusable bounds supplies none, even if a later row would.
+    broken = _forecast_row(temp={"min": None, "max": 3.0})
+    assert _today_bounds({"list": [yesterday, broken, today]}) is None
