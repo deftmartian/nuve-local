@@ -211,3 +211,45 @@ def test_diagnostics_certificate_and_firmware_match_flags() -> None:
         assert diag_mismatch["protocol"]["configured_firmware_matches_baseline"] is False
 
     asyncio.run(scenario())
+
+
+def test_diagnostics_report_forecast_source_and_per_date_provenance() -> None:
+    async def scenario() -> None:
+        runtime = NuveRuntime(serial="PRIVATE-SERIAL")
+        entry = FakeEntry(
+            runtime_data=NuveRuntimeData(runtime=runtime, server=FakeServer()),  # type: ignore[arg-type]
+            data={"serial": "PRIVATE-SERIAL", "token_sha256": "c" * 64},
+        )
+        before = (await async_get_config_entry_diagnostics(None, entry))["protocol"]  # type: ignore[arg-type]
+        assert before["forecast_source_type"] is None
+        assert before["forecast_row_count"] == 0
+        assert before["forecast_rows"] == []
+
+        provenance = [
+            {
+                "date": "2026-12-14",
+                "low_source": "forecast_day",
+                "high_source": "forecast_night",
+                "single_bound": False,
+            }
+        ]
+        runtime.async_set_forecast(
+            {
+                "city": {"name": "Private Town", "country": "CA", "timezone": -14400},
+                "list": [{"dt": 1, "temp": {"day": 11.0, "min": 10.0, "max": 11.0}}],
+            },
+            status="ok",
+            source_type="daily",
+            provenance=provenance,
+        )
+        diagnostics = await async_get_config_entry_diagnostics(None, entry)  # type: ignore[arg-type]
+        protocol = diagnostics["protocol"]
+        assert protocol["forecast_source_type"] == "daily"
+        assert protocol["forecast_row_count"] == 1
+        assert protocol["forecast_rows"] == provenance
+        # The forecast's location is not part of diagnostics.
+        assert "Private Town" not in repr(diagnostics)
+        protocol["forecast_rows"][0]["date"] = "changed"
+        assert runtime.forecast_provenance == provenance
+
+    asyncio.run(scenario())

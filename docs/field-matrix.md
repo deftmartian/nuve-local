@@ -151,9 +151,11 @@ labels are unclear, and installer settings cannot be changed.
 | current/forecast `weather[0]` | allowlisted OpenWeather icon + description | input only | W cache | Unsupported HA conditions fail closed |
 | forecast `dt` | local-noon Unix seconds, today/future, unique/sorted, max seven | input only | W cache | Physical weekday verified on exact device |
 | forecast `temp.day` | duplicate of validated daily high for native parser | input only | W cache | Added only because exact parser consumes it |
-| forecast `temp.min/max` canonical | finite °C, low <= high | input only | W cache | Runtime retains semantic low/high |
+| forecast `temp.min/max` canonical | finite °C envelope of the date's day high and night low, low <= high by construction; a single forecast bound is used for both | input only | W cache | Providers do not order day and night values (warm fronts); per-bound source kept in diagnostics |
 | forecast card wire slots | high sent in parser `min`, low in `max` | input only | W cache | Exact 1.5.8 QML renders first slot bold; display-only quirk |
 | forecast humidity | optional 0..100 %RH | input only | W cache | Provider may omit daily humidity |
+| forecast source type | HA `daily`, else `twice_daily` when it covers more dates (standard feature flags only) | input only | W cache, D diagnostics | Twice-daily dates are assembled from their own day and night periods |
+| forecast slot-reset rows | out-of-range `dt`, zero bounds, empty icon; pad to eight rows | wire only | None | Device-confirmed unset card (no weekday, fallback icon, 0 / 0) replaces stale days; never cached |
 | design temperature | proven empty-data no-op | U | Never | Required values are Fahrenheit; no trustworthy source |
 | contractor brand/phone | validated private options, never diagnostics | H config | stock metadata route | Private values must not enter logs/releases |
 | Settings `qr_url` / Technician Access QR | absolute HTTPS URL, separate from captured bootstrap URL | H config | canonical Settings response after baseline capture | Updates `contactContractor.technicianURL` for the separate Technician Access popup, not the Contact Contractor page |

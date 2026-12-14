@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Keep forecast days whose night low is above the day high (a warm front), and
+  days with only one forecast bound, instead of dropping them. Dropped days
+  shifted the remaining cards and left stale days from an earlier forecast in the
+  unused slots. Each card shows the date's warmest value first and its coldest
+  second.
+- Pad the forecast to every thermostat slot with rows that show the firmware's
+  own empty card (no weekday, 0 / 0), so unused slots no longer repeat stale
+  days. With no usable forecast every slot is reset instead of left unchanged.
+- Widen today's low/high on the current-weather screen to include the live
+  outdoor temperature between forecast refreshes.
+
+### Added
+
+- Use any Home Assistant weather entity that offers daily or twice-daily
+  forecasts. Daily is preferred; twice-daily is used when the entity offers
+  only that (for example NWS) or when it covers more dates. Twice-daily dates
+  are built from their own day and night periods. Hourly-only entities report
+  `unsupported_forecast_type`.
+- Report the forecast source type, row count, and which forecast period (or the
+  live observation) supplied each date's low and high in diagnostics.
+
 ## 0.0.10 - 2026-12-10
 
 ### Changed

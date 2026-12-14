@@ -103,6 +103,9 @@ async def async_get_config_entry_diagnostics(
             "weather_source_configured": bool(source_config.get(CONF_WEATHER_ENTITY)),
             "forecast_healthy": runtime.forecast_healthy,
             "forecast_status": runtime.forecast_status,
+            "forecast_source_type": runtime.forecast_source_type,
+            "forecast_row_count": runtime.forecast_row_count,
+            "forecast_rows": runtime.forecast_provenance,
             "forecast_updated_at": (
                 runtime.forecast_updated_at.isoformat() if runtime.forecast_updated_at else None
             ),

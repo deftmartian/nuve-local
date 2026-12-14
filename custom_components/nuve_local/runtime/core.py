@@ -217,10 +217,18 @@ class NuveRuntime(RuntimePolling):
         *,
         status: str,
         updated_at: datetime | None = None,
+        source_type: str | None = None,
+        provenance: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Cache one already validated forecast or select the firmware-safe no-op."""
+        """Cache one already validated forecast, or record that none is usable."""
 
-        self._forecast.update(payload, status=status, updated_at=updated_at)
+        self._forecast.update(
+            payload,
+            status=status,
+            updated_at=updated_at,
+            source_type=source_type,
+            provenance=provenance,
+        )
         self._notify_listeners()
 
     async def async_shutdown(self) -> None:

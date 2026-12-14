@@ -69,7 +69,7 @@ from .protocol import (
     render_settings_ack,
 )
 from .runtime import NuveRuntime
-from .weather import firmware_forecast_payload
+from .weather import firmware_empty_forecast_payload, firmware_forecast_payload
 
 if TYPE_CHECKING:
     from .storage import NuveBaselineStore
@@ -860,7 +860,10 @@ class NuveApiServer:
             else None
         )
         if bounds is not None:
-            minimum, maximum = bounds
+            # The cached forecast is refreshed every 45 minutes; widen today's
+            # labelled range at serve time so it always contains the live value.
+            minimum = min(bounds[0], temperature_c)
+            maximum = max(bounds[1], temperature_c)
         main: dict[str, Any] = {
             "temp": temperature_c,
             "temp_min": minimum,
@@ -889,16 +892,17 @@ class NuveApiServer:
 
     async def _weather_forecast(self, request: web.Request) -> web.Response:
         # DevApiExecutor unwraps the outer data object before the recovered
-        # forecast parser sees this list. An empty list touches no forecast
-        # slot and resets the retry interval, so it remains the fail-closed
-        # response whenever HA has no fully validated cached snapshot.
+        # forecast parser sees this list. The parser never clears a slot it is
+        # not sent, so every response covers all slots: real rows first, then
+        # reset rows that show the firmware's unset card instead of a stale day.
+        # Without a fully validated cached snapshot every slot is reset.
         payload = self._runtime.forecast_payload
         if (
             not self._metric_units_requested(request)
             or not self._runtime.forecast_healthy
             or payload is None
         ):
-            payload = {"list": []}
+            payload = firmware_empty_forecast_payload()
         else:
             payload = firmware_forecast_payload(payload)
         return web.json_response(_devapi_success_payload(copy.deepcopy(payload)))

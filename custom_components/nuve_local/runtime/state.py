@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -289,6 +290,24 @@ class RuntimeState:
         """Return the non-secret forecast status."""
 
         return self._forecast.status
+
+    @property
+    def forecast_source_type(self) -> str | None:
+        """Return which HA forecast type produced the cached forecast."""
+
+        return self._forecast.source_type
+
+    @property
+    def forecast_row_count(self) -> int:
+        """Return how many dated rows the cached forecast carries."""
+
+        return self._forecast.row_count
+
+    @property
+    def forecast_provenance(self) -> list[dict[str, Any]]:
+        """Return a copy of the per-date bound sources for diagnostics."""
+
+        return copy.deepcopy(self._forecast.provenance)
 
     @property
     def fan_mode(self) -> int | None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -89,6 +89,10 @@ class ForecastCache:
     payload: dict[str, Any] | None = None
     updated_at: datetime | None = None
     status: str = "not_configured"
+    # Non-wire metadata: which forecast type produced the payload and, per date,
+    # which period supplied each bound. Never served to the thermostat.
+    source_type: str | None = None
+    provenance: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def healthy(self) -> bool:
@@ -97,10 +101,26 @@ class ForecastCache:
         return self.payload is not None and self.status == "ok"
 
     def update(
-        self, payload: dict[str, Any] | None, *, status: str, updated_at: datetime | None
+        self,
+        payload: dict[str, Any] | None,
+        *,
+        status: str,
+        updated_at: datetime | None,
+        source_type: str | None = None,
+        provenance: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Store one forecast result, or the firmware-safe no-op when payload is None."""
+        """Store one forecast result, or no forecast when payload is None."""
 
         self.payload = copy.deepcopy(payload) if payload is not None else None
         self.status = status
         self.updated_at = updated_at or datetime.now(UTC)
+        has_payload = payload is not None
+        self.source_type = source_type if has_payload else None
+        self.provenance = copy.deepcopy(provenance) if has_payload and provenance else []
+
+    @property
+    def row_count(self) -> int:
+        """Return how many dated rows the cached forecast carries."""
+
+        rows = self.payload.get("list") if self.payload is not None else None
+        return len(rows) if isinstance(rows, list) else 0

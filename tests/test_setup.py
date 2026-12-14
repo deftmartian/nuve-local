@@ -303,6 +303,7 @@ def test_setup_uses_current_override_and_caches_daily_weather(monkeypatch: Any) 
                     "temperature": 12,
                     "temperature_unit": "°C",
                     "humidity": 70,
+                    "supported_features": 1,
                 },
                 name="Amherst",
                 last_reported=now,
@@ -469,7 +470,12 @@ def test_stalled_forecast_cannot_block_listener_start(monkeypatch: Any) -> None:
             def get(self, entity_id: str) -> Any:
                 return FakeState(
                     state="partlycloudy",
-                    attributes={"temperature": 12, "temperature_unit": "°C", "humidity": 70},
+                    attributes={
+                        "temperature": 12,
+                        "temperature_unit": "°C",
+                        "humidity": 70,
+                        "supported_features": 1,
+                    },
                     name="Amherst",
                     last_reported=now,
                 )
@@ -585,7 +591,12 @@ async def _forecast_source_updates_do_not_accumulate_refresh_tasks(monkeypatch: 
         def get(self, entity_id: str) -> Any:
             return FakeState(
                 state="partlycloudy",
-                attributes={"temperature": 12, "temperature_unit": "°C", "humidity": 70},
+                attributes={
+                    "temperature": 12,
+                    "temperature_unit": "°C",
+                    "humidity": 70,
+                    "supported_features": 1,
+                },
                 name="Amherst",
                 last_reported=now,
             )
