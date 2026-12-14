@@ -11,7 +11,11 @@
   second.
 - Pad the forecast to every thermostat slot with rows that show the firmware's
   own empty card (no weekday, 0 / 0), so unused slots no longer repeat stale
-  days. With no usable forecast every slot is reset instead of left unchanged.
+  days. A brief provider outage keeps showing the last good forecast for up to
+  six hours; once no forecast is usable every slot is reset instead of left
+  unchanged. Until the first refresh after startup the slots are left untouched.
+- Bound each forecast refresh, including the twice-daily fallback, by one
+  10-second budget so a stalled provider cannot delay setup longer than before.
 - Widen today's low/high on the current-weather screen to include the live
   outdoor temperature between forecast refreshes.
 

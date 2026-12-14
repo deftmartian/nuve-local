@@ -895,16 +895,18 @@ class NuveApiServer:
         # forecast parser sees this list. The parser never clears a slot it is
         # not sent, so every response covers all slots: real rows first, then
         # reset rows that show the firmware's unset card instead of a stale day.
-        # Without a fully validated cached snapshot every slot is reset.
+        # Before the first refresh nothing is known yet, so an empty list leaves
+        # every slot untouched. A brief outage keeps serving the last good
+        # forecast; once no forecast is usable every slot is reset.
         payload = self._runtime.forecast_payload
-        if (
-            not self._metric_units_requested(request)
-            or not self._runtime.forecast_healthy
-            or payload is None
-        ):
+        if not self._metric_units_requested(request):
             payload = firmware_empty_forecast_payload()
-        else:
+        elif self._runtime.forecast_pending:
+            payload = {"list": []}
+        elif self._runtime.forecast_servable and payload is not None:
             payload = firmware_forecast_payload(payload)
+        else:
+            payload = firmware_empty_forecast_payload()
         return web.json_response(_devapi_success_payload(copy.deepcopy(payload)))
 
     async def _unknown(self, request: web.Request) -> web.Response:

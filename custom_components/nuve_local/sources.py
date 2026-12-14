@@ -326,15 +326,17 @@ class ForecastRefresh:
                 return
             best: ForecastProjection | None = None
             failure: str | None = None
+            deadline = asyncio.get_running_loop().time() + FORECAST_REQUEST_TIMEOUT_SECONDS
             for forecast_type in forecast_types:
                 try:
-                    projection = await self._async_project(source, forecast_type)
+                    projection = await self._async_project(source, forecast_type, deadline)
                 except TimeoutError:
                     _LOGGER.warning(
                         "Timed out refreshing the configured %s weather forecast", forecast_type
                     )
                     failure = failure or "source_timeout"
-                    continue
+                    # The shared budget is spent; a fallback cannot run either.
+                    break
                 except Exception:  # Source integrations can fail independently of Nuve.
                     _LOGGER.warning(
                         "Unable to refresh the configured %s weather forecast", forecast_type
@@ -357,10 +359,12 @@ class ForecastRefresh:
             else:
                 self._runtime.async_set_forecast(None, status=failure or "invalid_or_empty")
 
-    async def _async_project(self, source: State, forecast_type: str) -> ForecastProjection | None:
-        """Fetch and validate one forecast type from the configured entity."""
+    async def _async_project(
+        self, source: State, forecast_type: str, deadline: float
+    ) -> ForecastProjection | None:
+        """Fetch and validate one forecast type before the refresh deadline."""
 
-        async with asyncio.timeout(FORECAST_REQUEST_TIMEOUT_SECONDS):
+        async with asyncio.timeout_at(deadline):
             response = await self._hass.services.async_call(
                 "weather",
                 "get_forecasts",

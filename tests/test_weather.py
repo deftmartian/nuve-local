@@ -371,7 +371,7 @@ def test_forecast_fails_closed_without_complete_supported_rows() -> None:
     )
 
 
-# Environment Canada for Amherst, issued 2026-12-13 16:00 AST and read at 21:30.
+# A warm-front forecast issued at 16:00 local time and read at 21:30.
 EC_NOW = datetime(2026, 12, 14, 1, 30, tzinfo=UTC)
 EC_HALIFAX: dict[str, Any] = {**HALIFAX, "now": EC_NOW}
 # HA's daily projection of it: a night-first today without a high, then each day
@@ -476,7 +476,7 @@ def test_tonight_only_today_takes_a_fresh_observation_as_its_other_bound(
     (today,) = projection.days
     assert (today.low, today.high) == expected
     assert (today.low_source, today.high_source) == sources
-    assert today.single_bound is (observed is None)
+    assert today.single_bound is (sources[0] == sources[1])
 
 
 def test_twice_daily_assembles_each_date_from_its_own_periods() -> None:

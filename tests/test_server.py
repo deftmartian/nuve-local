@@ -2224,6 +2224,36 @@ def test_device_system_endpoint_exact_contract() -> None:
     asyncio.run(scenario())
 
 
+def test_forecast_waits_for_the_first_refresh_and_survives_a_brief_outage() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        url = f"/api/weather-forecast?sn={SERIAL}&units=metric"
+        row = {
+            "dt": 1786291200,
+            "temp": {"day": 24.0, "min": 17.0, "max": 24.0},
+            "weather": [{"icon": "02d", "description": "partly cloudy"}],
+        }
+
+        async with TestClient(TestServer(server._create_app())) as client:
+            # Before the first refresh the slots are left untouched.
+            runtime.async_set_forecast(None, status="pending")
+            assert (await (await client.get(url, headers=HEADERS)).json())["data"] == {"list": []}
+
+            runtime.async_set_forecast({"list": [row]}, status="ok")
+            runtime.async_set_forecast(None, status="source_timeout")
+            rows = (await (await client.get(url, headers=HEADERS)).json())["data"]["list"]
+            assert rows[0]["temp"] == {"day": 24.0, "min": 24.0, "max": 17.0}
+            assert rows[1:] == [RESET_ROW] * 7
+
+            runtime._forecast.fetched_at = datetime.now(UTC) - timedelta(hours=7)
+            data = (await (await client.get(url, headers=HEADERS)).json())["data"]
+            assert data == {"list": [RESET_ROW] * 8}
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_weather_current_widens_todays_forecast_bounds_to_the_live_value() -> None:
     async def scenario() -> None:
         server, runtime, entry = _server()

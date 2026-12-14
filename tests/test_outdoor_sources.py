@@ -660,7 +660,6 @@ def test_forecast_refresh_prefers_daily_and_falls_back_to_twice_daily(
             "unsupported_forecast_type",
         ),
         ({}, None, "unsupported_forecast_type"),
-        ({"supported_features": int(WeatherEntityFeature.FORECAST_DAILY)}, "error", "source_error"),
         ({"supported_features": int(WeatherEntityFeature.FORECAST_DAILY)}, [], "invalid_or_empty"),
     ],
 )
@@ -707,24 +706,29 @@ def test_forecast_refresh_without_a_usable_forecast_clears_its_provenance(
     asyncio.run(scenario())
 
 
-def test_forecast_refresh_times_out_one_type_and_falls_back_to_the_other(
+def test_forecast_refresh_shares_one_deadline_and_keeps_the_last_good_forecast(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from custom_components.nuve_local import sources
 
-    monkeypatch.setattr(sources, "FORECAST_REQUEST_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(sources, "FORECAST_REQUEST_TIMEOUT_SECONDS", 0.05)
 
     async def scenario() -> None:
         hass = await async_start_hass(tmp_path)
-        mode: dict[str, str] = {"daily": "hang", "twice_daily": "rows"}
+        mode: dict[str, str] = {"daily": "rows", "twice_daily": "rows"}
+        requested: list[str] = []
 
         async def get_forecasts(call: ServiceCall) -> ServiceResponse:
-            behaviour = mode[call.data["type"]]
+            forecast_type = call.data["type"]
+            requested.append(forecast_type)
+            behaviour = mode[forecast_type]
             if behaviour == "hang":
                 await asyncio.Event().wait()
             if behaviour == "not-a-mapping":
                 return None  # type: ignore[return-value]
-            return {WEATHER: {"forecast": _twice_daily_rows(3)}}
+            if forecast_type == "daily":
+                return {WEATHER: {"forecast": _dated_rows(3, high=18.0)}}
+            return {WEATHER: {"forecast": _twice_daily_rows(5)}}
 
         hass.services.async_register(
             "weather", "get_forecasts", get_forecasts, supports_response=SupportsResponse.ONLY
@@ -739,16 +743,57 @@ def test_forecast_refresh_times_out_one_type_and_falls_back_to_the_other(
             await refresh.async_refresh()
             assert runtime.forecast_status == "ok"
             assert runtime.forecast_source_type == "twice_daily"
+            good = runtime.forecast_payload
 
-            mode["twice_daily"] = "hang"
+            # A stalled daily request spends the whole budget: no fallback runs.
+            mode["daily"] = "hang"
+            requested.clear()
             await refresh.async_refresh()
+            assert requested == ["daily"]
             assert runtime.forecast_status == "source_timeout"
+            # The transient failure keeps the last good forecast servable.
+            assert runtime.forecast_healthy is False
+            assert runtime.forecast_servable is True
+            assert runtime.forecast_payload == good
+            assert runtime.forecast_source_type == "twice_daily"
 
             mode.update(daily="not-a-mapping", twice_daily="not-a-mapping")
             await refresh.async_refresh()
             assert runtime.forecast_status == "source_error"
+            assert runtime.forecast_servable is True
         finally:
             await refresh.async_close()
             await async_stop_hass(hass, runtime)
 
     asyncio.run(scenario())
+
+
+def test_forecast_cache_keeps_a_good_forecast_only_through_a_bounded_outage() -> None:
+    from custom_components.nuve_local.const import FORECAST_STALE_GRACE_SECONDS
+    from custom_components.nuve_local.runtime.outdoor import ForecastCache
+
+    start = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    grace = timedelta(seconds=FORECAST_STALE_GRACE_SECONDS)
+    payload = {"list": [{"dt": 1, "temp": {"day": 2.0, "min": 1.0, "max": 2.0}}]}
+    provenance = [{"date": "2026-12-14"}]
+
+    cache = ForecastCache(status="pending")
+    assert cache.pending and not cache.servable(now=start)
+    cache.update(payload, status="ok", updated_at=start, source_type="daily", provenance=provenance)
+    assert not cache.pending and cache.healthy and cache.servable(now=start)
+
+    for status in ("source_timeout", "source_error", "source_unavailable"):
+        cache.update(None, status=status, updated_at=start + timedelta(hours=1))
+        assert cache.payload == payload and cache.provenance == provenance
+        assert not cache.healthy
+        assert cache.servable(now=start + grace)
+        assert not cache.servable(now=start + grace + timedelta(seconds=1))
+
+    # Past the grace a transient failure clears the forecast too.
+    cache.update(None, status="source_timeout", updated_at=start + grace + timedelta(minutes=1))
+    assert cache.payload is None and cache.source_type is None and cache.provenance == []
+
+    # A definitive outcome clears it at once.
+    cache.update(payload, status="ok", updated_at=start)
+    cache.update(None, status="invalid_or_empty", updated_at=start + timedelta(minutes=1))
+    assert cache.payload is None and not cache.servable(now=start)

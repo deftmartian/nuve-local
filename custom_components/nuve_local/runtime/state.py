@@ -292,6 +292,18 @@ class RuntimeState:
         return self._forecast.status
 
     @property
+    def forecast_pending(self) -> bool:
+        """Return whether the configured forecast source has not been read yet."""
+
+        return self._forecast.pending
+
+    @property
+    def forecast_servable(self) -> bool:
+        """Return whether a fresh or briefly stale forecast may be served."""
+
+        return self._forecast.servable()
+
+    @property
     def forecast_source_type(self) -> str | None:
         """Return which HA forecast type produced the cached forecast."""
 

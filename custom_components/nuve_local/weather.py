@@ -203,7 +203,11 @@ def _local_forecast_stamp(value: Any, zone: ZoneInfo) -> tuple[date, time | None
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=zone)
-    local = parsed.astimezone(zone)
+    try:
+        local = parsed.astimezone(zone)
+    except OverflowError, ValueError:
+        # A stamp at the edge of the datetime range cannot be localised.
+        return None
     return local.date(), local.time()
 
 
@@ -241,7 +245,8 @@ def _assemble_day(
         high=high[0],
         low_source=low[1],
         high_source=high[1],
-        single_bound=len(candidates) == 1,
+        # Both numbers come from one value: a lone bound, or an equal stand-in.
+        single_bound=low[1] == high[1],
         weather=weather,
         humidity=humidity,
     )
@@ -297,6 +302,7 @@ def _twice_daily_periods(
             not is_daytime
             and local_time is not None
             and local_time < _OVERNIGHT_CUTOFF
+            and local_date > date.min
             and not any(
                 day_time is None or day_time <= local_time
                 for day_time in day_times.get(local_date, ())
