@@ -386,6 +386,15 @@ slot first and in bold. Nuve Local swaps only the two display slots on the wire 
 the daily high is emphasized while its canonical Home Assistant forecast remains
 ordered low <= high.
 
+The forecast model has exactly seven slots, created once at startup. The parser
+overwrites only as many slots as the response carries (after discarding a first
+row dated before the device's today) and never clears the rest, so a shorter
+forecast leaves earlier days on screen. A row with an out-of-range `dt`, zero
+bounds and an empty icon renders as the slot's unset card: no weekday, the
+clear-sky fallback icon and 0 / 0. Nuve Local pads every response to eight rows
+with such rows (confirmed on the device on 2026-12-13); no payload can render a
+fully blank card.
+
 Weather is an input to display and outdoor-temperature-dependent control decisions,
 but its temporary absence does not invalidate an otherwise authoritative HVAC
 baseline. Missing current or design-temperature values are failed closed rather

@@ -5,12 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, UnitOfTemperature
+from homeassistant.components.weather import WeatherEntityFeature
+from homeassistant.const import (
+    ATTR_SUPPORTED_FEATURES,
+    ATTR_UNIT_OF_MEASUREMENT,
+    UnitOfTemperature,
+)
 from homeassistant.core import State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import (
@@ -29,7 +34,15 @@ from .const import (
     OUTDOOR_RECHECK_SECONDS,
 )
 from .runtime.outdoor import observation_is_fresh
-from .weather import build_forecast_payload, condition_weather, display_location_name
+from .weather import (
+    FORECAST_DAYS,
+    FORECAST_TYPE_DAILY,
+    FORECAST_TYPE_TWICE_DAILY,
+    ForecastProjection,
+    build_forecast,
+    condition_weather,
+    display_location_name,
+)
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -66,6 +79,24 @@ def validated_humidity(value: Any) -> float | None:
 
 
 UNUSABLE_STATES = frozenset({"unknown", "unavailable"})
+
+
+def supported_forecast_types(attributes: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the forecast types to request, in preference order.
+
+    Uses only the standard weather-entity feature flags, so any provider that
+    offers daily or twice-daily forecasts works; hourly-only entities get none.
+    """
+
+    features = attributes.get(ATTR_SUPPORTED_FEATURES)
+    if not isinstance(features, int) or isinstance(features, bool):
+        return ()
+    forecast_types: list[str] = []
+    if features & WeatherEntityFeature.FORECAST_DAILY:
+        forecast_types.append(FORECAST_TYPE_DAILY)
+    if features & WeatherEntityFeature.FORECAST_TWICE_DAILY:
+        forecast_types.append(FORECAST_TYPE_TWICE_DAILY)
+    return tuple(forecast_types)
 
 
 def _weather_conditions(
@@ -207,7 +238,7 @@ def register_outdoor_updates(
 
 
 class ForecastRefresh:
-    """Bound, coalesced daily-forecast projection owned by one config entry."""
+    """Bound, coalesced forecast projection owned by one config entry."""
 
     def __init__(
         self,
@@ -244,7 +275,7 @@ class ForecastRefresh:
                 self._hass,
                 refresh_forecast_from_source,
                 timedelta(minutes=FORECAST_REFRESH_MINUTES),
-                name="Nuve Local daily forecast refresh",
+                name="Nuve Local forecast refresh",
             )
         )
 
@@ -258,7 +289,7 @@ class ForecastRefresh:
             return
         self._task = self._hass.async_create_task(
             self._run_until_quiet(),
-            "Refresh Nuve Local daily forecast after source update",
+            "Refresh Nuve Local forecast after source update",
         )
 
     async def _run_until_quiet(self) -> None:
@@ -272,7 +303,13 @@ class ForecastRefresh:
             self._task = None
 
     async def async_refresh(self) -> None:
-        """Fetch one bounded daily forecast without blocking the listener."""
+        """Fetch one bounded forecast without blocking the listener.
+
+        Daily rows are preferred because providers aggregate them per calendar
+        day. When the entity also offers twice-daily periods and the daily rows
+        cover fewer than seven dates, the source that covers more dates wins
+        (ties keep daily).
+        """
 
         if self._closed:
             return
@@ -280,53 +317,81 @@ class ForecastRefresh:
             if self._closed:
                 return
             source = self._hass.states.get(self._weather_entity_id)
-            if source is None or source.state in {"unknown", "unavailable"}:
+            if source is None or source.state in UNUSABLE_STATES:
                 self._runtime.async_set_forecast(None, status="source_unavailable")
                 return
-            try:
-                async with asyncio.timeout(FORECAST_REQUEST_TIMEOUT_SECONDS):
-                    response = await self._hass.services.async_call(
-                        "weather",
-                        "get_forecasts",
-                        {"type": "daily"},
-                        blocking=True,
-                        target={"entity_id": self._weather_entity_id},
-                        return_response=True,
+            forecast_types = supported_forecast_types(source.attributes)
+            if not forecast_types:
+                self._runtime.async_set_forecast(None, status="unsupported_forecast_type")
+                return
+            best: ForecastProjection | None = None
+            failure: str | None = None
+            deadline = asyncio.get_running_loop().time() + FORECAST_REQUEST_TIMEOUT_SECONDS
+            for forecast_type in forecast_types:
+                try:
+                    projection = await self._async_project(source, forecast_type, deadline)
+                except TimeoutError:
+                    _LOGGER.warning(
+                        "Timed out refreshing the configured %s weather forecast", forecast_type
                     )
-                if not isinstance(response, dict):
-                    raise TypeError("weather forecast service returned no response mapping")
-                entity_response = response.get(self._weather_entity_id)
-                forecasts = (
-                    entity_response.get("forecast") if isinstance(entity_response, dict) else None
+                    failure = failure or "source_timeout"
+                    # The shared budget is spent; a fallback cannot run either.
+                    break
+                except Exception:  # Source integrations can fail independently of Nuve.
+                    _LOGGER.warning(
+                        "Unable to refresh the configured %s weather forecast", forecast_type
+                    )
+                    failure = failure or "source_error"
+                    continue
+                if projection is not None and (
+                    best is None or projection.row_count > best.row_count
+                ):
+                    best = projection
+                if best is not None and best.row_count >= FORECAST_DAYS:
+                    break
+            if best is not None:
+                self._runtime.async_set_forecast(
+                    best.payload,
+                    status="ok",
+                    source_type=best.source_type,
+                    provenance=best.provenance(),
                 )
-                payload = build_forecast_payload(
-                    forecasts,
-                    temperature_unit=source.attributes.get("temperature_unit"),
-                    time_zone=self._hass.config.time_zone,
-                    city_name=display_location_name(source.name) or source.name,
-                    country=getattr(self._hass.config, "country", None),
-                    # Only a fresh observation may stand in for today's missing
-                    # forecast bound; a stale one would invent today's weather.
-                    current_temperature_c=(
-                        self._runtime.outdoor_temperature_c
-                        if self._runtime.outdoor_is_fresh
-                        else None
-                    ),
-                    current_condition=source.state,
-                    current_humidity=validated_humidity(source.attributes.get("humidity")),
-                )
-            except TimeoutError:
-                _LOGGER.warning("Timed out refreshing the configured daily weather forecast")
-                self._runtime.async_set_forecast(None, status="source_timeout")
-                return
-            except Exception:  # Source integrations can fail independently of Nuve.
-                _LOGGER.warning("Unable to refresh the configured daily weather forecast")
-                self._runtime.async_set_forecast(None, status="source_error")
-                return
-            self._runtime.async_set_forecast(
-                payload,
-                status="ok" if payload is not None else "invalid_or_empty",
+            else:
+                self._runtime.async_set_forecast(None, status=failure or "invalid_or_empty")
+
+    async def _async_project(
+        self, source: State, forecast_type: str, deadline: float
+    ) -> ForecastProjection | None:
+        """Fetch and validate one forecast type before the refresh deadline."""
+
+        async with asyncio.timeout_at(deadline):
+            response = await self._hass.services.async_call(
+                "weather",
+                "get_forecasts",
+                {"type": forecast_type},
+                blocking=True,
+                target={"entity_id": self._weather_entity_id},
+                return_response=True,
             )
+        if not isinstance(response, dict):
+            raise TypeError("weather forecast service returned no response mapping")
+        entity_response = response.get(self._weather_entity_id)
+        forecasts = entity_response.get("forecast") if isinstance(entity_response, dict) else None
+        return build_forecast(
+            forecasts,
+            forecast_type=forecast_type,
+            temperature_unit=source.attributes.get("temperature_unit"),
+            time_zone=self._hass.config.time_zone,
+            city_name=display_location_name(source.name) or source.name,
+            country=getattr(self._hass.config, "country", None),
+            # Only a fresh observation may stand in for today's missing
+            # forecast bound; a stale one would invent today's weather.
+            current_temperature_c=(
+                self._runtime.outdoor_temperature_c if self._runtime.outdoor_is_fresh else None
+            ),
+            current_condition=source.state,
+            current_humidity=validated_humidity(source.attributes.get("humidity")),
+        )
 
     async def async_close(self) -> None:
         """Cancel the in-flight refresh and release source subscriptions."""

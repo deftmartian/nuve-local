@@ -1678,6 +1678,16 @@ def test_weather_current_returns_only_observed_state_and_fails_stale() -> None:
     asyncio.run(scenario())
 
 
+# The device-confirmed (2026-12-13) row that returns one forecast slot to its
+# unset card: no weekday, the clear-sky fallback icon and 0 / 0.
+RESET_ROW = {
+    "dt": 10_000_000_000_000_000,
+    "temp": {"day": 0, "min": 0, "max": 0},
+    "humidity": 0,
+    "weather": [{"icon": "", "description": ""}],
+}
+
+
 def test_forecast_projection_and_design_temperature_safe_noop() -> None:
     async def scenario() -> None:
         server, runtime, entry = _server()
@@ -1690,10 +1700,11 @@ def test_forecast_projection_and_design_temperature_safe_noop() -> None:
                 headers=HEADERS,
             )
             assert forecast.status == 200
+            # Without a forecast every slot is reset rather than left stale.
             assert await forecast.json() == {
                 "success": True,
                 "status": "ok",
-                "data": {"list": []},
+                "data": {"list": [RESET_ROW] * 8},
             }
 
             runtime.async_set_forecast(
@@ -1726,7 +1737,10 @@ def test_forecast_projection_and_design_temperature_safe_noop() -> None:
                             "temp": {"day": 24.0, "min": 24.0, "max": 17.0},
                             "humidity": 70.0,
                             "weather": [{"icon": "02d", "description": "partly cloudy"}],
-                        }
+                        },
+                        # One extra row covers slot seven when the firmware drops
+                        # a past-dated first row.
+                        *[RESET_ROW] * 7,
                     ],
                 },
             }
@@ -2210,6 +2224,79 @@ def test_device_system_endpoint_exact_contract() -> None:
     asyncio.run(scenario())
 
 
+def test_forecast_waits_for_the_first_refresh_and_survives_a_brief_outage() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        url = f"/api/weather-forecast?sn={SERIAL}&units=metric"
+        row = {
+            "dt": 1786291200,
+            "temp": {"day": 24.0, "min": 17.0, "max": 24.0},
+            "weather": [{"icon": "02d", "description": "partly cloudy"}],
+        }
+
+        async with TestClient(TestServer(server._create_app())) as client:
+            # Before the first refresh the slots are left untouched.
+            runtime.async_set_forecast(None, status="pending")
+            assert (await (await client.get(url, headers=HEADERS)).json())["data"] == {"list": []}
+
+            runtime.async_set_forecast({"list": [row]}, status="ok")
+            runtime.async_set_forecast(None, status="source_timeout")
+            rows = (await (await client.get(url, headers=HEADERS)).json())["data"]["list"]
+            assert rows[0]["temp"] == {"day": 24.0, "min": 24.0, "max": 17.0}
+            assert rows[1:] == [RESET_ROW] * 7
+
+            # Today's bounds on the current-weather screen survive the outage too.
+            runtime.async_set_outdoor_temperature(20.0, "Garden", observed_at=datetime.now(UTC))
+            today = {**row, "dt": int(datetime.now(UTC).timestamp())}
+            runtime.async_set_forecast({"list": [today]}, status="ok")
+            runtime.async_set_forecast(None, status="source_error")
+            current = await client.get(f"/api/weather-current?sn={SERIAL}", headers=HEADERS)
+            main = (await current.json())["data"]["main"]
+            assert (main["temp_min"], main["temp_max"]) == (17.0, 24.0)
+
+            runtime._forecast.fetched_at = datetime.now(UTC) - timedelta(hours=7)
+            data = (await (await client.get(url, headers=HEADERS)).json())["data"]
+            assert data == {"list": [RESET_ROW] * 8}
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_weather_current_widens_todays_forecast_bounds_to_the_live_value() -> None:
+    async def scenario() -> None:
+        server, runtime, entry = _server()
+        _paired(server, runtime, entry)
+        observed_at = datetime.now(UTC)
+        runtime.async_set_forecast(
+            {
+                "city": {"name": "Amherst", "country": "CA", "timezone": TEST_UTC_OFFSET},
+                "list": [
+                    {
+                        "dt": int(observed_at.timestamp()),
+                        "temp": {"day": 11.0, "min": 2.0, "max": 11.0},
+                        "weather": [{"icon": "02d", "description": "partly cloudy"}],
+                    }
+                ],
+            },
+            status="ok",
+        )
+
+        async with TestClient(TestServer(server._create_app())) as client:
+            for live, expected in ((15.0, (2.0, 15.0)), (-3.5, (-3.5, 11.0)), (7.0, (2.0, 11.0))):
+                runtime.async_set_outdoor_temperature(live, "Garden", observed_at=observed_at)
+                current = await client.get(f"/api/weather-current?sn={SERIAL}", headers=HEADERS)
+                main = (await current.json())["data"]["main"]
+                assert (main["temp_min"], main["temp_max"]) == expected
+        # The cached forecast row itself is never widened.
+        payload = runtime.forecast_payload
+        assert payload is not None
+        assert payload["list"][0]["temp"] == {"day": 11.0, "min": 2.0, "max": 11.0}
+        await runtime.async_shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_weather_units_fail_closed_and_bounds_require_a_healthy_forecast() -> None:
     async def scenario() -> None:
         server, runtime, entry = _server()
@@ -2248,11 +2335,14 @@ def test_weather_units_fail_closed_and_bounds_require_a_healthy_forecast() -> No
             imperial = await client.get(
                 f"/api/weather-forecast?sn={SERIAL}&units=imperial", headers=HEADERS
             )
-            assert (await imperial.json())["data"] == {"list": []}
+            assert (await imperial.json())["data"] == {"list": [RESET_ROW] * 8}
             metric = await client.get(
                 f"/api/weather-forecast?sn={SERIAL}&units=metric", headers=HEADERS
             )
-            assert len((await metric.json())["data"]["list"]) == 1
+            rows = (await metric.json())["data"]["list"]
+            assert len(rows) == 8
+            assert rows[0]["temp"] == {"day": 11.0, "min": 11.0, "max": 2.0}
+            assert rows[1:] == [RESET_ROW] * 7
         await runtime.async_shutdown()
 
     asyncio.run(scenario())
@@ -2498,3 +2588,14 @@ def test_quiet_unsupported_endpoints_are_get_only(
     assert [(record.levelno, record.getMessage()) for record in server_records] == [
         (logging.WARNING, f"Nuve thermostat requested unsupported endpoint POST {path}")
     ]
+
+
+def test_forecast_bounds_find_today_after_midnight_and_order_the_pair() -> None:
+    yesterday = _forecast_row(dt=int(_LOCAL_MIDNIGHT.timestamp()) - 3600, temp={"min": 0, "max": 1})
+    today = _forecast_row(temp={"min": 9.0, "max": 3.0})
+
+    # Between midnight and the next refresh, today is the second row.
+    assert _today_bounds({"list": ["junk", {"dt": 1e20}, yesterday, today]}) == (3.0, 9.0)
+    # A today row with unusable bounds supplies none, even if a later row would.
+    broken = _forecast_row(temp={"min": None, "max": 3.0})
+    assert _today_bounds({"list": [yesterday, broken, today]}) is None

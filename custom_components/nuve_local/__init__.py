@@ -28,6 +28,7 @@ from .const import (
     CONF_TOKEN_SHA256,
     CONF_WEATHER_ENTITY,
     DEFAULT_CONTROL_ENABLED,
+    FORECAST_STATUS_PENDING,
     PLATFORMS,
 )
 from .contractor import ContractorLogoError, load_validated_contractor_logo
@@ -152,6 +153,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: NuveConfigEntry) -> bool
 
     async def async_stop_listener(_: Any) -> None:
         await server.async_stop()
+
+    if config.get(CONF_WEATHER_ENTITY):
+        # Until the first refresh completes the listener must not reset the
+        # thermostat's forecast slots.
+        runtime.async_set_forecast(None, status=FORECAST_STATUS_PENDING)
 
     try:
         try:

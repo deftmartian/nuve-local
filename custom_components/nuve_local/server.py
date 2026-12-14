@@ -69,7 +69,7 @@ from .protocol import (
     render_settings_ack,
 )
 from .runtime import NuveRuntime
-from .weather import firmware_forecast_payload
+from .weather import firmware_empty_forecast_payload, firmware_forecast_payload
 
 if TYPE_CHECKING:
     from .storage import NuveBaselineStore
@@ -137,27 +137,31 @@ def _finite_number(value: Any) -> TypeGuard[int | float]:
 def _forecast_today_bounds(
     forecast: Any, *, zone: ZoneInfo | None, now: datetime
 ) -> tuple[float, float] | None:
-    """Return today's forecast min/max when the first row is dated today."""
+    """Return the low/high of the forecast row dated local today, if any.
+
+    Today is usually the first row, but between local midnight and the next
+    refresh the first row is yesterday's, so every row is checked.
+    """
 
     rows = forecast.get("list") if isinstance(forecast, dict) else None
-    first = rows[0] if isinstance(rows, list) and rows else None
-    if not isinstance(first, dict) or zone is None:
+    if not isinstance(rows, list) or zone is None:
         return None
-    row_temp = first.get("temp")
-    row_timestamp = first.get("dt")
-    try:
-        row_is_today = (
-            _finite_number(row_timestamp)
-            and datetime.fromtimestamp(row_timestamp, UTC).astimezone(zone).date()
-            == now.astimezone(zone).date()
-        )
-    except OSError, OverflowError, ValueError:
+    today = now.astimezone(zone).date()
+    for row in rows:
+        if not isinstance(row, dict) or not _finite_number(row_timestamp := row.get("dt")):
+            continue
+        try:
+            row_date = datetime.fromtimestamp(row_timestamp, UTC).astimezone(zone).date()
+        except OSError, OverflowError, ValueError:
+            continue
+        if row_date != today:
+            continue
+        row_temp = row.get("temp")
+        low = row_temp.get("min") if isinstance(row_temp, dict) else None
+        high = row_temp.get("max") if isinstance(row_temp, dict) else None
+        if _finite_number(low) and _finite_number(high):
+            return float(min(low, high)), float(max(low, high))
         return None
-    if not row_is_today or not isinstance(row_temp, dict):
-        return None
-    low, high = row_temp.get("min"), row_temp.get("max")
-    if _finite_number(low) and _finite_number(high):
-        return float(low), float(high)
     return None
 
 
@@ -856,11 +860,14 @@ class NuveApiServer:
         minimum = maximum = temperature_c
         bounds = (
             _forecast_today_bounds(self._runtime.forecast_payload, zone=zone, now=now)
-            if self._runtime.forecast_healthy
+            if self._runtime.forecast_servable
             else None
         )
         if bounds is not None:
-            minimum, maximum = bounds
+            # The cached forecast is refreshed every 45 minutes; widen today's
+            # labelled range at serve time so it always contains the live value.
+            minimum = min(bounds[0], temperature_c)
+            maximum = max(bounds[1], temperature_c)
         main: dict[str, Any] = {
             "temp": temperature_c,
             "temp_min": minimum,
@@ -889,19 +896,23 @@ class NuveApiServer:
 
     async def _weather_forecast(self, request: web.Request) -> web.Response:
         # DevApiExecutor unwraps the outer data object before the recovered
-        # forecast parser sees this list. An empty list touches no forecast
-        # slot and resets the retry interval, so it remains the fail-closed
-        # response whenever HA has no fully validated cached snapshot.
+        # forecast parser sees this list. The parser never clears a slot it is
+        # not sent, so every response covers all slots: real rows first, then
+        # reset rows that show the firmware's unset card instead of a stale day.
+        # Before the first refresh nothing is known yet, so an empty list leaves
+        # every slot untouched. A brief outage keeps serving the last good
+        # forecast; once no forecast is usable every slot is reset.
         payload = self._runtime.forecast_payload
-        if (
-            not self._metric_units_requested(request)
-            or not self._runtime.forecast_healthy
-            or payload is None
-        ):
+        if not self._metric_units_requested(request):
+            payload = firmware_empty_forecast_payload()
+        elif self._runtime.forecast_pending:
             payload = {"list": []}
-        else:
+        elif self._runtime.forecast_servable and payload is not None:
             payload = firmware_forecast_payload(payload)
-        return web.json_response(_devapi_success_payload(copy.deepcopy(payload)))
+        else:
+            payload = firmware_empty_forecast_payload()
+        # Both projections above return fresh copies of the cache.
+        return web.json_response(_devapi_success_payload(payload))
 
     async def _unknown(self, request: web.Request) -> web.Response:
         if request.method == "GET" and request.path == "/api/sync/client":

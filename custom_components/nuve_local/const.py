@@ -115,7 +115,16 @@ OUTDOOR_MAX_AGE_SECONDS = 900
 # noticed (and the other source used) without waiting for a state event.
 OUTDOOR_RECHECK_SECONDS = 60
 FORECAST_REFRESH_MINUTES = 45
+# One budget for every forecast request of a refresh, including the twice-daily
+# fallback, so a stalled provider cannot delay setup longer than one request did.
 FORECAST_REQUEST_TIMEOUT_SECONDS = 10
+# A transient refresh failure keeps serving the last good forecast for this long.
+# Under a day, so at most one served row (today's, after midnight) is past-dated,
+# and the firmware discards that one itself.
+FORECAST_STALE_GRACE_SECONDS = 6 * 3600
+# Refresh outcomes that say nothing about whether a forecast exists.
+FORECAST_TRANSIENT_STATUSES = frozenset({"source_timeout", "source_error", "source_unavailable"})
+FORECAST_STATUS_PENDING = "pending"
 BOOTSTRAP_WINDOW_SECONDS = 120
 PAIRING_WINDOW_SECONDS = 5 * 60
 TEMP_CORRECTION_VERSIONS_BY_FIRMWARE = {
