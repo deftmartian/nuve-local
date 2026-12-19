@@ -7,3 +7,5 @@ coverage.xml
 htmlcov/
 .coverage
 dist/
+
+.uv-cache/
