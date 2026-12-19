@@ -23,8 +23,8 @@ env:
   # renovate: datasource=github-releases depName=astral-sh/uv
   UV_VERSION: "0.13.13"
   UV_PYTHON_PREFERENCE: only-managed
-  # Keep uv's cache on the same filesystem as the workspace so venv installs hard-link instead of copying.
-  UV_CACHE_DIR: /workspace/.uv-cache
+  # Keep uv's cache on the same bind mount as the workspace .venv so installs hard-link instead of copying.
+  UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
 
 jobs:
   check:
