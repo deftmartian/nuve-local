@@ -23,6 +23,8 @@ env:
   # renovate: datasource=github-releases depName=astral-sh/uv
   UV_VERSION: "0.13.13"
   UV_PYTHON_PREFERENCE: only-managed
+  # Keep uv's cache on the same filesystem as the workspace so venv installs hard-link instead of copying.
+  UV_CACHE_DIR: /workspace/.uv-cache
 
 jobs:
   check:
@@ -33,9 +35,6 @@ jobs:
 
       - name: uv (checksum-verified release)
         run: scripts/ci-install-uv
-
-      - name: Build tools (pycares has no Python 3.14 wheel and builds with CMake)
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake >/dev/null
 
       - name: Python and dev dependencies (from uv.lock)
         run: uv sync --frozen
@@ -52,9 +51,6 @@ jobs:
       - name: uv (checksum-verified release)
         run: scripts/ci-install-uv
 
-      - name: Build tools (pycares has no Python 3.14 wheel and builds with CMake)
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake >/dev/null
-
       - name: Test suite on the advertised Home Assistant minimum
         run: scripts/check_ha_compat.sh
 
@@ -67,14 +63,14 @@ jobs:
       - name: uv (checksum-verified release)
         run: scripts/ci-install-uv
 
-      - name: Build tools (git for the Core checkout; CMake for pycares)
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake git >/dev/null
+      - name: git (for Home Assistant Core sparse checkout)
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null
 
       - name: hassfest
         run: scripts/hassfest
 
   secrets:
-    runs-on: trixie
+    runs-on: light
     timeout-minutes: 10
     env:
       # renovate: datasource=github-releases depName=gitleaks/gitleaks
