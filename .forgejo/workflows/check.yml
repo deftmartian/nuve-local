@@ -43,8 +43,6 @@ jobs:
 
       - name: scripts/check
         env:
-          # On the same bind mount as the workspace .venv, so installs hard-link instead of copying. Set per step:
-          # the workflow-level env is evaluated without the workspace path.
           UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
         run: scripts/check
 
@@ -59,8 +57,6 @@ jobs:
 
       - name: Test suite on the advertised Home Assistant minimum
         env:
-          # On the same bind mount as the workspace .venv, so installs hard-link instead of copying. Set per step:
-          # the workflow-level env is evaluated without the workspace path.
           UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
         run: scripts/check_ha_compat.sh
 
@@ -78,8 +74,6 @@ jobs:
 
       - name: hassfest
         env:
-          # On the same bind mount as the workspace .venv, so installs hard-link instead of copying. Set per step:
-          # the workflow-level env is evaluated without the workspace path.
           UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
         run: scripts/hassfest
 
